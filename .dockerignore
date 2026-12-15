@@ -1,0 +1,10 @@
+# Build context is the repo root (see services/payment-core/Dockerfile).
+# Keep secrets, VCS history, tests and docs out of the image/context.
+.git
+.env
+tests/
+services/payment-core/tests/
+chaos-tests/
+docs/
+.ruff_cache
+**/__pycache__

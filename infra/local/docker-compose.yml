@@ -1,0 +1,151 @@
+name: payment-platform
+
+# Shared environment for all payment-core containers. DATABASE_URL /
+# RABBITMQ_URL use compose service hostnames (not localhost: the app
+# runs inside containers). Chaos flags can be overridden from the
+# shell / root .env, e.g. CHAOS_PROVIDER_TIMEOUT=true make up.
+x-payment-env: &payment-env
+  DATABASE_URL: postgresql://payment:payment@postgres:5432/payment
+  RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+  LEASE_SECONDS: "30"
+  HEARTBEAT_SECONDS: "10"
+  OUTBOX_POLL_INTERVAL_MS: "500"
+  ENVIRONMENT: "${ENVIRONMENT:-local}"
+  LOG_FORMAT: "${LOG_FORMAT:-json}"
+  RABBITMQ_PUBLISH_TIMEOUT_SECONDS: "${RABBITMQ_PUBLISH_TIMEOUT_SECONDS:-10}"
+  DB_LOCK_TIMEOUT_MS: "${DB_LOCK_TIMEOUT_MS:-10000}"
+  REAPER_INTERVAL_SECONDS: "30"
+  RECONCILER_INTERVAL_SECONDS: "15"
+  METRICS_PORT: "9090"
+  # Pool sizing: 7 app containers x max 5 = at most 35 connections.
+  DB_POOL_MIN_SIZE: "${DB_POOL_MIN_SIZE:-1}"
+  DB_POOL_MAX_SIZE: "${DB_POOL_MAX_SIZE:-5}"
+  DB_CONNECT_TIMEOUT: "${DB_CONNECT_TIMEOUT:-5}"
+  # The invariant collector (3 views, every 15s) runs ONLY on the
+  # reconciler (see its service below); every process still serves
+  # /metrics on METRICS_PORT. Scaling workers must not multiply it.
+  ENABLE_INVARIANT_COLLECTOR: "false"
+  CHAOS_DELAY_MS: "${CHAOS_DELAY_MS:-0}"
+  CHAOS_CRASH_AFTER_CLAIM: "${CHAOS_CRASH_AFTER_CLAIM:-false}"
+  CHAOS_PROVIDER_TIMEOUT: "${CHAOS_PROVIDER_TIMEOUT:-false}"
+
+x-payment-build: &payment-build
+  build:
+    context: ../..
+    dockerfile: services/payment-core/Dockerfile
+  image: payment-core
+
+x-payment-depends: &payment-depends
+  depends_on:
+    postgres:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-payment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-payment}
+      POSTGRES_DB: ${POSTGRES_DB:-payment}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # 001_init.sql then 002_seed_local.sql run in alphabetical order on
+      # first initialization of a fresh data volume (make reset re-runs).
+      - ../../db/migrations:/docker-entrypoint-initdb.d:ro
+      - ../../db/tests:/tests:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-payment} -d $${POSTGRES_DB:-payment}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      # The guest administrator user also comes from definitions.json;
+      # these defaults only seed the image entrypoint if no definition
+      # is loaded, and match it (guest/guest).
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # ---- payment-core entrypoints (one image, seven containers) ----
+
+  api:
+    <<: [*payment-build, *payment-depends]
+    hostname: api
+    command: ["python", "-m", "app.api"]
+    environment: *payment-env
+    ports:
+      - "${API_PORT:-8000}:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  sweeper:
+    <<: [*payment-build, *payment-depends]
+    hostname: sweeper
+    command: ["python", "-m", "app.sweeper"]
+    environment: *payment-env
+    restart: unless-stopped
+
+  worker-1:
+    <<: [*payment-build, *payment-depends]
+    hostname: worker-1
+    command: ["python", "-m", "app.worker"]
+    environment: *payment-env
+    restart: unless-stopped
+
+  worker-2:
+    <<: [*payment-build, *payment-depends]
+    hostname: worker-2
+    command: ["python", "-m", "app.worker"]
+    environment: *payment-env
+    restart: unless-stopped
+
+  dlq-handler:
+    <<: [*payment-build, *payment-depends]
+    hostname: dlq-handler
+    command: ["python", "-m", "app.dlq_handler"]
+    environment: *payment-env
+    restart: unless-stopped
+
+  reaper:
+    <<: [*payment-build, *payment-depends]
+    hostname: reaper
+    command: ["python", "-m", "app.reaper"]
+    environment: *payment-env
+    restart: unless-stopped
+
+  reconciler:
+    <<: [*payment-build, *payment-depends]
+    hostname: reconciler
+    command: ["python", "-m", "app.reconciler"]
+    environment:
+      <<: *payment-env
+      # Single owner of the invariant-collector queries (DESIGN.md #8).
+      ENABLE_INVARIANT_COLLECTOR: "true"
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  rabbitmq_data:

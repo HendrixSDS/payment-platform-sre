@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DATABASE_URL: postgresql://payment:payment@localhost:5432/payment
+  RABBITMQ_URL: amqp://guest:guest@localhost:5672/
+
+jobs:
+  build-test:
+    name: schema smoke, lint, pytest, image scan
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: payment
+          POSTGRES_PASSWORD: payment
+          POSTGRES_DB: payment
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U payment -d payment"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
+      rabbitmq:
+        image: rabbitmq:3.13-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: guest
+          RABBITMQ_DEFAULT_PASS: guest
+        ports:
+          - "5672:5672"
+          - "15672:15672"
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 20s
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/payment-core/requirements.txt
+
+      # Step 1: schema + smoke test. stdout (EXPECTED OK / EXPECTED ERROR
+      # markers) and stderr (actual ERROR: lines) are captured to separate
+      # files, because merging them can interleave/split lines. The checker
+      # then asserts every EXPECTED OK step produced no error (the only
+      # errors anywhere are the 10 expected ones) and every EXPECTED ERROR
+      # step actually failed with its intended constraint.
+      - name: Step 1 - apply schema and run smoke test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_init.sql
+          set +e
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=0 -f db/tests/smoke_test.sql > smoke.out 2> smoke.err
+          psql_status=$?
+          set -e
+          echo "--- smoke_test.sql stdout ---"
+          cat smoke.out
+          echo "--- smoke_test.sql stderr ---"
+          cat smoke.err
+          if [ "$psql_status" -ne 0 ]; then
+            echo "psql exited with $psql_status"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import re
+          import sys
+
+          out = open("smoke.out", encoding="utf-8").read()
+          err = open("smoke.err", encoding="utf-8").read()
+
+          ok_markers = out.count("EXPECTED OK")
+          error_markers = out.count("EXPECTED ERROR")
+          error_lines = [line for line in err.splitlines() if "ERROR:" in line]
+
+          signatures = {
+              "uq_ledger_tx_entry_type": 1,
+              "table is append-only": 3,
+              "illegal status transition": 1,
+              "business fields are immutable": 1,
+              "fk_tx_destination": 1,
+              "ledger entries exist but transaction": 1,
+              "marked COMPLETED without valid balanced ledger entries": 1,
+              "ck_accounts_non_negative": 1,
+          }
+          counts = {name: err.count(name) for name in signatures}
+
+          print(f"EXPECTED OK markers: {ok_markers}")
+          print(f"EXPECTED ERROR markers: {error_markers}")
+          print(f"ERROR: lines: {len(error_lines)}")
+          for name, expected in signatures.items():
+              print(f"  {name}: {counts[name]} (expected {expected})")
+          # The two invariant views at the end of the smoke file must be empty.
+          empty_views = out.count("(0 rows)")
+          print(f"empty invariant views '(0 rows)': {empty_views}")
+
+          failures = []
+          if ok_markers < 11:
+              failures.append(f"only {ok_markers} EXPECTED OK markers found")
+          if error_markers < 8:
+              failures.append(f"only {error_markers} EXPECTED ERROR markers found")
+          if len(error_lines) != 10:
+              failures.append(
+                  f"expected exactly 10 ERROR: lines (one per EXPECTED ERROR step, "
+                  f"none in EXPECTED OK steps), got {len(error_lines)}"
+              )
+          for name, expected in signatures.items():
+              if counts[name] != expected:
+                  failures.append(f"{name}: got {counts[name]}, expected {expected}")
+          if empty_views < 2:
+              failures.append(f"expected at least 2 empty invariant views, got {empty_views}")
+          if not re.search(r"total_balance[^\n]*\n[^\n]*\n\s*0\s*\n", out):
+              failures.append("total balance invariant (must be 0) not found in smoke output")
+
+          if failures:
+              print("SMOKE CHECK FAILED:")
+              for failure in failures:
+                  print(f"  - {failure}")
+              sys.exit(1)
+          print("SMOKE CHECK PASSED: all EXPECTED OK steps succeeded, all EXPECTED ERROR steps failed as required")
+          PY
+
+      # Step 2: lint + integration tests against the service containers.
+      - name: Step 2 - ruff and pytest
+        run: |
+          pip install -r services/payment-core/requirements.txt pytest pytest-asyncio httpx ruff
+          ruff check services/payment-core
+          pytest services/payment-core/tests -v
+
+      # Step 3: build the production image and scan it for CRITICAL CVEs.
+      - name: Step 3 - build image and run Trivy scan
+        run: |
+          docker build -f services/payment-core/Dockerfile -t payment-core:ci .
+          mkdir -p "$HOME/.local/bin"
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b "$HOME/.local/bin"
+          export PATH="$HOME/.local/bin:$PATH"
+          trivy image --exit-code 1 --severity CRITICAL payment-core:ci

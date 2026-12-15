@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://payment-platform.local/contracts/payment-event.schema.json",
+  "title": "PaymentEvent",
+  "description": "Payload for payment.requested and payment.completed messages. The payload intentionally carries only the transaction_id, the schema version v, and optional metadata -- never amounts, account numbers, or other business data (DESIGN.md sections 0.4, 4.4, 7). The event_type itself (payment.requested / payment.completed) travels out-of-band: outbox_events.event_type, AMQP routing key and headers. Serialized payload must be <= 64KB (65536 bytes), enforced by ck_outbox_payload_size in the DB and by consumer-side validation before any processing.",
+  "x-max-payload-size-bytes": 65536,
+  "type": "object",
+  "additionalProperties": false,
+  "maxProperties": 3,
+  "required": ["transaction_id", "v"],
+  "properties": {
+    "transaction_id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+      "description": "transactions.id -- the only business identifier in the payload."
+    },
+    "v": {
+      "type": "integer",
+      "const": 1,
+      "minimum": 1,
+      "maximum": 1,
+      "description": "Payload schema version."
+    },
+    "metadata": {
+      "type": "object",
+      "maxProperties": 20,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[a-z][a-z0-9_]*$"
+      },
+      "additionalProperties": {
+        "type": ["string", "number", "boolean", "null"],
+        "maxLength": 512
+      },
+      "description": "Optional small, non-sensitive annotations (e.g. reason=reaper|redrive for payment.requested, status=COMPLETED for payment.completed). Keep total payload <= 64KB."
+    }
+  },
+  "anyOf": [
+    { "$ref": "#/$defs/paymentRequested" },
+    { "$ref": "#/$defs/paymentCompleted" }
+  ],
+  "$defs": {
+    "paymentRequested": {
+      "title": "payment.requested",
+      "description": "Emitted by the API (via outbox) when a transaction is created, and re-emitted by the Reaper on redelivery. Routed to payment.process.",
+      "type": "object",
+      "additionalProperties": false,
+      "maxProperties": 3,
+      "required": ["transaction_id", "v"],
+      "properties": {
+        "transaction_id": { "$ref": "#/properties/transaction_id" },
+        "v": { "$ref": "#/properties/v" },
+        "metadata": {
+          "type": "object",
+          "maxProperties": 20,
+          "properties": {
+            "event_type": { "const": "payment.requested" },
+            "reason": {
+              "type": "string",
+              "enum": ["reaper", "redrive", "retry", "initial"],
+              "maxLength": 128
+            }
+          },
+          "additionalProperties": {
+            "type": ["string", "number", "boolean", "null"],
+            "maxLength": 512
+          }
+        }
+      }
+    },
+    "paymentCompleted": {
+      "title": "payment.completed",
+      "description": "Emitted by the worker (via outbox) in the same DB transaction that writes the ledger entries and marks the transaction COMPLETED. Routed to payment.events.",
+      "type": "object",
+      "additionalProperties": false,
+      "maxProperties": 3,
+      "required": ["transaction_id", "v"],
+      "properties": {
+        "transaction_id": { "$ref": "#/properties/transaction_id" },
+        "v": { "$ref": "#/properties/v" },
+        "metadata": {
+          "type": "object",
+          "maxProperties": 20,
+          "properties": {
+            "event_type": { "const": "payment.completed" },
+            "status": { "const": "COMPLETED" }
+          },
+          "additionalProperties": {
+            "type": ["string", "number", "boolean", "null"],
+            "maxLength": 512
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+pydantic>=2,<3
+pydantic-settings>=2.5,<3
+psycopg[binary,pool]>=3.2,<4
+aio-pika>=9.4,<10
+prometheus-client>=0.20,<1
+jsonschema>=4.23,<5
