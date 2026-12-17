@@ -1,6 +1,6 @@
 # Payment Reliability Lab — Thiết kế nghiệp vụ & schema
 
-> Tài liệu đi kèm `db/001_init.sql` (DDL) và `db/smoke_test.sql` (kiểm chứng các cơ chế).
+> Tài liệu đi kèm `db/migrations/001_init.sql` (DDL) và `db/tests/smoke_test.sql` (kiểm chứng các cơ chế).
 > Stack giả định: **PostgreSQL 13+**, **RabbitMQ 3.12+ (quorum queue)**. Schema và smoke test đã được chạy thử trên PostgreSQL 16.
 > Các sơ đồ dùng Mermaid, GitHub render trực tiếp.
 
@@ -170,7 +170,7 @@ FROM ins;
 
 - **Câu hỏi "request 1 đang chạy dở thì request 2 tới?"** được giải quyết tự nhiên: phần việc đồng bộ của API chỉ là một transaction DB rất ngắn. Nếu request 1 chưa commit, `INSERT` của request 2 **tự chờ** trên unique index cho tới khi request 1 commit/rollback. Vì vậy không cần trạng thái "in-flight" riêng. Giữ isolation mặc định `READ COMMITTED` cho đoạn này.
 - `request_hash` = SHA-256 của body đã chuẩn hoá (sắp xếp key, bỏ khoảng trắng).
-- Key sống cùng giao dịch nên **không hết hạn** (xem `docs/adr/` nếu muốn tách bảng TTL)
+- Key sống cùng giao dịch nên **không hết hạn** (muốn TTL thì tách bảng `idempotency_keys` riêng — xem mục Trade-off ở cuối tài liệu).
 
 ### 4.2 DB lưu xong nhưng RabbitMQ sập (dual-write)
 
@@ -447,7 +447,7 @@ LIMIT 100
 FOR UPDATE OF t SKIP LOCKED;
 ```
 
-Mệnh đề `NOT EXISTS` ngăn Reaper "bơm" thêm bản tin khi hệ thống chỉ đang backlog bình thường. Event trùng nếu có vẫn an toàn nhờ worker idempotent.Mệnh đề `NOT EXISTS` ngăn Reaper "bơm" thêm bản tin khi hệ thống chỉ đang backlog bình thường, và dùng `t.updated_at` để không kích hoạt nhầm trên giao dịch vừa được redrive. Event trùng nếu có vẫn an toàn nhờ worker idempotent.
+Mệnh đề `NOT EXISTS` ngăn Reaper "bơm" thêm bản tin khi hệ thống chỉ đang backlog bình thường, và dùng `t.updated_at` để không kích hoạt nhầm trên giao dịch vừa được redrive. Event trùng nếu có vẫn an toàn nhờ worker idempotent.
 
 ## 6. Mở rộng: gọi provider bên ngoài & trạng thái `UNKNOWN`
 
@@ -568,7 +568,7 @@ erDiagram
 | 2   | Tổng số dư toàn hệ thống = 0                        | `SELECT sum(balance_minor) FROM accounts;` → 0                                                                    |
 | 3   | `COMPLETED` ⇔ có đúng 2 bút toán                    | `SELECT * FROM v_ledger_orphans;` → rỗng                                                                          |
 | 4   | Không giao dịch nào kẹt quá ngưỡng                  | `SELECT * FROM v_stuck_transactions;` → rỗng sau khi hệ thống ổn định                                             |
-| 5   | Không outbox nào chưa publish quá lâu               | `ELECT count(*) FROM outbox_events WHERE published_at IS NULL AND created_at < now() - interval '5 minutes';` → 0 |
+| 5   | Không outbox nào chưa publish quá lâu               | `SELECT count(*) FROM outbox_events WHERE published_at IS NULL AND created_at < now() - interval '5 minutes';` → 0 |
 
 
 Các truy vấn này được export thành **Prometheus metrics** (trong `deploy/observability/`) và cấu hình `PrometheusRule` bắn cảnh báo ngay lập tức nếu #1, #2 hoặc #3 khác 0.
@@ -592,7 +592,7 @@ Các truy vấn này được export thành **Prometheus metrics** (trong `deplo
 ## 10. Giới hạn đã biết & đánh đổi
 
 - **Không có exactly-once thật.** Hệ thống là at-least-once + idempotent. Đây là lựa chọn có chủ đích.
-- **Polling thay vì CDC (Debezium).** Đơn giản, dễ demo, nhưng thêm độ trễ ~poll interval và tải đọc lên DB. CDC là hướng nâng cấp khi lưu lượng lớn (xem `docs/adr/`).
+- **Polling thay vì CDC (Debezium).** Đơn giản, dễ demo, nhưng thêm độ trễ ~poll interval và tải đọc lên DB. CDC là hướng nâng cấp khi lưu lượng lớn.
 - **Key idempotency không có TTL** vì nằm trên bảng giao dịch. Muốn TTL thì tách bảng `idempotency_keys` (kèm `response_snapshot`) và dọn định kỳ.
 - **Thứ tự bản tin không được đảm bảo**, nên toàn bộ quyết định dựa vào trạng thái trong DB, không dựa vào thứ tự đến.
 - **Một DB duy nhất cho sổ cái.** Chia shard/đa vùng sẽ cần thiết kế khác (saga, 2PC, hoặc ledger chuyên dụng).

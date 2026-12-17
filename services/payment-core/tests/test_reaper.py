@@ -7,7 +7,7 @@ exactly once per event window, with a contract-shaped payload.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from conftest import ALICE_ID, MERCHANT_ID
@@ -65,7 +65,7 @@ async def _scalar(db: Database, sql: str, params: tuple = ()) -> object:
 
 
 async def test_reaper_reemits_expired_processing_lease_once(db: Database):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     await _insert(
         db,
         status="PROCESSING",
@@ -115,7 +115,7 @@ async def test_reaper_reemits_expired_processing_lease_once(db: Database):
 
 
 async def test_reaper_reemits_old_pending_transaction(db: Database):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     await _insert(
         db,
         status="PENDING",

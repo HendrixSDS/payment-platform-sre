@@ -11,6 +11,7 @@ change to the process that performed it (``worker-<instance>``,
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -31,7 +32,13 @@ class Database:
         self.pool: AsyncConnectionPool | None = None
 
     async def connect(self) -> AsyncConnectionPool:
-        """Open the pool (idempotent). Rows come back as dicts."""
+        """Open the pool and prove it works (idempotent).
+
+        Rows come back as dicts. ``open()`` alone is not enough: the
+        pool worker starts even when the database is unreachable, so the
+        caller used to get a healthy-looking object and only discover
+        the outage 30s later on the first query (AUD-P2-06).
+        """
         if self.pool is None:
             # NOTE: psycopg-pool has no `connect_timeout` constructor
             # parameter; the libpq connection timeout travels in
@@ -47,7 +54,15 @@ class Database:
                     "connect_timeout": self.settings.db_connect_timeout,
                 },
             )
-        await self.pool.open()
+        try:
+            await self.pool.open()
+            await self._verify_connectivity()
+        except BaseException:
+            # A pool that cannot serve a single statement is useless;
+            # drop it so a later connect() retries from scratch instead
+            # of reusing a worker that is already in a failure loop.
+            await self.close()
+            raise
         logger.info(
             "postgres pool open (min=%s max=%s connect_timeout=%s)",
             self.settings.db_pool_min_size,
@@ -55,6 +70,27 @@ class Database:
             self.settings.db_connect_timeout,
         )
         return self.pool
+
+    async def _verify_connectivity(self) -> None:
+        """Fail fast at startup instead of hanging on the first query.
+
+        One real round trip, bounded by ``db_connect_timeout`` plus a
+        small margin (the pool checkout itself waits up to
+        ``PoolTimeout``, 30s by default, which is the delay this guard
+        exists to remove). Any failure is re-raised with the underlying
+        cause so the container log names the actual problem.
+        """
+        pool = self._require_pool()
+        budget = max(self.settings.db_connect_timeout, 1.0) + 2.0
+        try:
+            async with asyncio.timeout(budget):
+                async with pool.connection() as conn:
+                    await conn.execute("SELECT 1")
+        except Exception as exc:
+            raise RuntimeError(
+                "postgres is not reachable at startup "
+                f"(database_url host check, budget={budget:.1f}s): {exc!r}"
+            ) from exc
 
     async def close(self) -> None:
         if self.pool is not None:

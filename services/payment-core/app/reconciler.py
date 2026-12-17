@@ -8,15 +8,26 @@ provider what happened to ``provider_request_id`` (= transaction id,
 so the provider answers idempotently; in this lab the mock provider's
 record is the latest ``provider_attempts`` row), and settles:
 
-* provider recorded the charge (SUCCEEDED, or TIMEOUT = response lost
-  after recording) -> write the ledger and mark COMPLETED;
-* provider declined -> mark FAILED with ``finished_at``;
-* nothing recorded yet (SENT / no attempt) -> back to PENDING with a
-  fresh ``payment.requested`` outbox event so a worker retries the
-  charge under the same idempotency key;
+* provider answered **explicitly** ``SUCCEEDED`` -> write the ledger and
+  mark COMPLETED;
+* provider answered **explicitly** ``DECLINED`` -> mark FAILED with
+  ``finished_at``;
+* no provider attempt exists at all -> back to PENDING with a fresh
+  ``payment.requested`` outbox event so a worker retries the charge
+  under the same idempotency key;
+* the attempt is ``SENT`` / ``TIMEOUT`` / ``ERROR`` -> **stay UNKNOWN**.
+  These statuses are ambiguous: they record that a call was attempted,
+  not what the provider decided. Settling on them would invent a
+  financial outcome (AUD-P2-01). The row stays visible in
+  ``v_stuck_transactions`` until provider evidence arrives;
 * provider charged but the wallet can no longer fund it -> leave the
   row UNKNOWN (never FAILED: that would hide a real liability) and log
   an error for manual reconciliation.
+
+Fairness (AUD-P2-03): candidates are ordered by ``updated_at`` and every
+evaluation that leaves the row UNKNOWN refreshes ``updated_at``, so a
+blocked row moves to the back of the queue instead of permanently
+occupying the ``LIMIT 100`` window and starving newer rows.
 """
 
 from __future__ import annotations
@@ -39,10 +50,14 @@ logger = logging.getLogger(__name__)
 _CANDIDATES_SQL = """
 SELECT id FROM transactions
 WHERE status = 'UNKNOWN'
-ORDER BY created_at
+ORDER BY updated_at
 LIMIT 100
 """
 
+# AUD-P2-02: only provider evidence written under the transaction's
+# CURRENT fencing token may be used to settle it. A zombie worker from
+# an older token can still write provider_attempts rows; those must not
+# decide the outcome of a transaction that has since been re-claimed.
 _LOCKED_SQL = """
 SELECT t.id, t.source_account_id, t.destination_account_id,
        t.amount_minor, t.currency, t.fencing_token,
@@ -51,6 +66,7 @@ FROM transactions t
 LEFT JOIN LATERAL (
   SELECT status FROM provider_attempts
   WHERE transaction_id = t.id
+    AND fencing_token = t.fencing_token
   ORDER BY id DESC
   LIMIT 1
 ) pa ON true
@@ -60,14 +76,22 @@ FOR UPDATE OF t SKIP LOCKED
 
 
 def _provider_verdict(attempt_status: str | None) -> str:
-    """Mock provider answer for provider_request_id = transaction id."""
-    if attempt_status in ("SUCCEEDED", "TIMEOUT"):
-        # TIMEOUT here means the response was lost *after* the provider
-        # recorded the charge under our idempotency key.
+    """Classify the evidence held by the latest in-token provider attempt.
+
+    ``completed`` / ``failed`` require an explicit provider answer.
+    ``pending`` means the provider was never called for this token, so a
+    retry is safe. Everything else is ambiguous and must not settle
+    (AUD-P2-01).
+    """
+    if attempt_status == "SUCCEEDED":
         return "completed"
-    if attempt_status in ("DECLINED", "ERROR"):
+    if attempt_status == "DECLINED":
         return "failed"
-    return "pending"
+    if attempt_status is None:
+        return "pending"
+    # SENT / TIMEOUT / ERROR: the call was attempted but the provider
+    # never gave a definitive answer. Keep the row UNKNOWN.
+    return "unknown"
 
 
 async def reconcile_one(db: Database, actor: str, tx_id: UUID) -> str:
@@ -124,7 +148,27 @@ async def reconcile_one(db: Database, actor: str, tx_id: UUID) -> str:
             )
             return "failed"
 
-        # Provider charged the customer: settle the internal ledger.
+        if verdict == "unknown":
+            # Ambiguous evidence (SENT/TIMEOUT/ERROR): no state change.
+            # AUD-P2-03: refresh updated_at so this row leaves the
+            # front of the ORDER BY updated_at candidate window and
+            # newer UNKNOWN rows get their turn.
+            await conn.execute(
+                """
+                UPDATE transactions SET updated_at = now()
+                WHERE id = %s AND status = 'UNKNOWN'
+                """,
+                (tx_id,),
+            )
+            logger.info(
+                "reconciliation deferred tx=%s: provider attempt status=%s is "
+                "ambiguous; leaving UNKNOWN for provider evidence",
+                tx_id,
+                tx.get("attempt_status"),
+            )
+            return "unknown"
+
+        # Provider answered SUCCEEDED for the current fencing token:
         src = tx["source_account_id"]
         dst = tx["destination_account_id"]
         amount = int(tx["amount_minor"])
@@ -161,6 +205,15 @@ async def reconcile_one(db: Database, actor: str, tx_id: UUID) -> str:
                 tx_id,
                 src,
                 amount,
+            )
+            # AUD-P2-03: same fairness bookkeeping as the ambiguous path,
+            # so a permanently blocked row cannot pin the candidate window.
+            await conn.execute(
+                """
+                UPDATE transactions SET updated_at = now()
+                WHERE id = %s AND status = 'UNKNOWN'
+                """,
+                (tx_id,),
             )
             return "needs_funds"
 
@@ -235,6 +288,10 @@ async def reconcile_once(db: Database, actor: str) -> dict[str, int]:
         outcomes[outcome] = outcomes.get(outcome, 0) + 1
         if outcome in ("completed", "failed", "pending", "needs_funds"):
             TRANSACTIONS_TOTAL.labels(status=outcome).inc()
+        if outcome != "unknown":
+            # "unknown" is an evaluation result, not a state transition,
+            # so it is not counted in TRANSACTIONS_TOTAL; the row stays
+            # visible through v_stuck_transactions instead.
             logger.info("reconciled tx=%s -> %s", tx_id, outcome)
     return outcomes
 

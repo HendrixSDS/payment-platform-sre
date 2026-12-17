@@ -7,6 +7,8 @@ The ledger is append-only, illegal status transitions are rejected by
 
 from __future__ import annotations
 
+import os
+import time
 from uuid import UUID
 
 import psycopg
@@ -175,3 +177,200 @@ async def test_completed_without_ledger_is_rejected_at_commit(db: Database):
             )
     assert "without valid balanced ledger entries" in str(excinfo.value)
     assert await _scalar(db, "SELECT count(*) AS n FROM transactions WHERE id = %s AND status = 'PROCESSING'", (tx_id,)) == 1
+
+
+# ---------------------------------------------------------------------------
+# AUD-P1-15 -- the COMPLETED/ledger guard must also cover direct INSERTs
+# ---------------------------------------------------------------------------
+
+
+async def test_completed_insert_without_ledger_is_rejected_at_commit(db: Database):
+    """A direct INSERT with status=COMPLETED must not bypass the guard."""
+    tx_id = UUID("00000000-0000-0000-0000-0000000000d4")
+
+    with pytest.raises(psycopg.Error) as excinfo:
+        async with db.transaction(actor="test-guards") as conn:
+            await conn.execute(
+                """
+                INSERT INTO transactions (
+                  id, client_id, idempotency_key, request_hash,
+                  source_account_id, destination_account_id, amount_minor, currency,
+                  status, finished_at
+                ) VALUES (%s, 'test-client', %s, %s, %s, %s, %s, 'VND',
+                          'COMPLETED', now())
+                """,
+                (tx_id, "test-guards-0004", "e" * 64, ALICE_ID, MERCHANT_ID, _AMOUNT),
+            )
+    assert "without valid balanced ledger entries" in str(excinfo.value)
+    assert (
+        await _scalar(db, "SELECT count(*) AS n FROM transactions WHERE id = %s", (tx_id,))
+        == 0
+    )
+
+
+# ---------------------------------------------------------------------------
+# AUD-P1-21 -- transaction_events must be append-only against TRUNCATE too
+# ---------------------------------------------------------------------------
+
+
+async def test_transaction_events_cannot_be_truncated(db: Database):
+    tx_id = UUID("00000000-0000-0000-0000-0000000000d5")
+    await _insert_completed_tx(db, tx_id, "test-guards-0005")
+
+    with pytest.raises(psycopg.Error) as excinfo:
+        async with db.transaction(actor="test-guards") as conn:
+            await conn.execute("TRUNCATE transaction_events")
+    assert "append-only" in str(excinfo.value)
+    assert (
+        await _scalar(
+            db,
+            "SELECT count(*) AS n FROM transaction_events WHERE transaction_id = %s",
+            (tx_id,),
+        )
+        >= 1
+    )
+
+
+async def test_transaction_events_cannot_be_updated_or_deleted(db: Database):
+    tx_id = UUID("00000000-0000-0000-0000-0000000000d6")
+    await _insert_completed_tx(db, tx_id, "test-guards-0006")
+
+    for sql in (
+        "UPDATE transaction_events SET actor = 'tampered' WHERE transaction_id = %s",
+        "DELETE FROM transaction_events WHERE transaction_id = %s",
+    ):
+        with pytest.raises(psycopg.Error) as excinfo:
+            async with db.transaction(actor="test-guards") as conn:
+                await conn.execute(sql, (tx_id,))
+        assert "append-only" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# AUD-P2-10 -- provider evidence is immutable once the tx is terminal
+# ---------------------------------------------------------------------------
+
+
+async def test_provider_attempt_is_immutable_after_terminal(db: Database):
+    tx_id = UUID("00000000-0000-0000-0000-0000000000d7")
+    await _insert_completed_tx(db, tx_id, "test-guards-0007")
+    async with db.transaction(actor="test-setup") as conn:
+        await conn.execute(
+            """
+            INSERT INTO provider_attempts
+              (transaction_id, fencing_token, provider_request_id, status)
+            VALUES (%s, 1, %s, 'SUCCEEDED')
+            """,
+            (tx_id, str(tx_id)),
+        )
+
+    for sql in (
+        "UPDATE provider_attempts SET status = 'DECLINED' WHERE transaction_id = %s",
+        "DELETE FROM provider_attempts WHERE transaction_id = %s",
+    ):
+        with pytest.raises(psycopg.Error) as excinfo:
+            async with db.transaction(actor="test-guards") as conn:
+                await conn.execute(sql, (tx_id,))
+        assert "already COMPLETED" in str(excinfo.value)
+
+    assert (
+        await _scalar(
+            db,
+            "SELECT count(*) AS n FROM provider_attempts WHERE transaction_id = %s",
+            (tx_id,),
+        )
+        == 1
+    )
+
+
+async def test_provider_attempt_can_still_change_before_terminal(db: Database):
+    """The guard must not freeze evidence while the outcome is open."""
+    tx_id = UUID("00000000-0000-0000-0000-0000000000d8")
+    async with db.transaction(actor="test-setup") as conn:
+        await conn.execute(
+            """
+            INSERT INTO transactions (
+              id, client_id, idempotency_key, request_hash,
+              source_account_id, destination_account_id, amount_minor, currency
+            ) VALUES (%s, 'test-client', %s, %s, %s, %s, %s, 'VND')
+            """,
+            (tx_id, "test-guards-0008", "f" * 64, ALICE_ID, MERCHANT_ID, _AMOUNT),
+        )
+        await conn.execute(
+            """
+            INSERT INTO provider_attempts
+              (transaction_id, fencing_token, provider_request_id, status)
+            VALUES (%s, 1, %s, 'SENT')
+            """,
+            (tx_id, str(tx_id)),
+        )
+
+    async with db.transaction(actor="test-guards") as conn:
+        await conn.execute(
+            "UPDATE provider_attempts SET status = 'TIMEOUT' WHERE transaction_id = %s",
+            (tx_id,),
+        )
+    assert (
+        await _scalar(
+            db,
+            "SELECT status AS n FROM provider_attempts WHERE transaction_id = %s",
+            (tx_id,),
+        )
+        == "TIMEOUT"
+    )
+
+
+# ---------------------------------------------------------------------------
+# AUD-P2-06 -- startup must prove connectivity, not return an empty pool
+# ---------------------------------------------------------------------------
+
+
+async def test_connect_fails_fast_when_database_is_unreachable():
+    """A dead database must fail at connect(), not 30s later on query #1."""
+    settings = make_settings(
+        database_url="postgresql://payment:payment@127.0.0.1:1/payment_none",
+        db_connect_timeout=1.0,
+        db_pool_min_size=1,
+        db_pool_max_size=1,
+    )
+    database = Database(settings)
+
+    started = time.monotonic()
+    with pytest.raises((RuntimeError, psycopg.Error, TimeoutError)):
+        await database.connect()
+    elapsed = time.monotonic() - started
+
+    # The old behaviour returned a healthy-looking pool here and only
+    # raised PoolTimeout (30s) on the first query.
+    assert elapsed < 10.0, f"connect() took {elapsed:.1f}s; expected fail-fast"
+    assert database.pool is None, "a failed connect() must not leave a pool behind"
+    await database.close()  # idempotent no-op, must not raise
+
+
+# ---------------------------------------------------------------------------
+# AUD-P1-02 -- the harness must refuse to wipe a live database
+# ---------------------------------------------------------------------------
+
+
+def test_fixture_refuses_a_live_database():
+    """A non-test DSN is rejected before any table is truncated."""
+    from conftest import database_name, require_isolated_database
+
+    assert database_name("postgresql://user:pw@host:5432/payment") == "payment"
+    assert database_name("postgresql://user:pw@host:5432/payment_test?ssl=disable") == (
+        "payment_test"
+    )
+
+    with pytest.raises(RuntimeError, match="refusing to run the test suite"):
+        require_isolated_database("postgresql://payment:payment@host:5432/payment")
+
+    # Test-like names pass without any environment override.
+    require_isolated_database("postgresql://payment:payment@host:5432/payment_audit_test")
+
+    # Explicit escape hatch for a deliberately disposable database.
+    os.environ["PAYMENT_TESTS_ALLOW_DB"] = "payment"
+    try:
+        require_isolated_database("postgresql://payment:payment@host:5432/payment")
+    finally:
+        del os.environ["PAYMENT_TESTS_ALLOW_DB"]
+    with pytest.raises(RuntimeError, match="refusing to run the test suite"):
+        require_isolated_database("postgresql://payment:payment@host:5432/payment")

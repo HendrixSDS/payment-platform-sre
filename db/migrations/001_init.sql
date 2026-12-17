@@ -9,6 +9,13 @@
 --    CREDIT = tiền VÀO tài khoản     (balance tăng)
 --    => balance(account) = Σ CREDIT − Σ DEBIT, tổng balance toàn hệ thống luôn = 0
 --    (nạp tiền ban đầu = chuyển từ một tài khoản SYSTEM allow_negative = true)
+--
+-- Idempotency (AUD-P1-13): file này chạy lại được trên database đã tồn tại.
+--   CREATE TABLE / CREATE INDEX dùng IF NOT EXISTS, CREATE VIEW dùng
+--   CREATE OR REPLACE, mọi CREATE TRIGGER đều có DROP TRIGGER IF EXISTS
+--   kèm theo, và các constraint bổ sung cho bảng đã tồn tại nằm trong
+--   DO ... IF NOT EXISTS (pg_constraint). Chạy lần 2 không lỗi và không
+--   mất dữ liệu.
 -- =====================================================================
 
 BEGIN;
@@ -33,7 +40,7 @@ END $$;
 -- ---------------------------------------------------------------------
 -- 1. accounts — số dư là bản CACHE của sổ cái, luôn cập nhật cùng tx với ledger
 -- ---------------------------------------------------------------------
-CREATE TABLE accounts (
+CREATE TABLE IF NOT EXISTS accounts (
   id             uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
   owner_ref      text        NOT NULL,
   kind           text        NOT NULL CHECK (kind IN ('CUSTOMER','MERCHANT','SYSTEM')),
@@ -50,13 +57,14 @@ CREATE TABLE accounts (
   CONSTRAINT ck_accounts_non_negative CHECK (allow_negative OR balance_minor >= 0)
 );
 
+DROP TRIGGER IF EXISTS trg_accounts_updated_at ON accounts;
 CREATE TRIGGER trg_accounts_updated_at
   BEFORE UPDATE ON accounts FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- ---------------------------------------------------------------------
 -- 2. transactions — trung tâm: idempotency + state machine + lease
 -- ---------------------------------------------------------------------
-CREATE TABLE transactions (
+CREATE TABLE IF NOT EXISTS transactions (
   id                     uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
 
   -- Idempotency (tình huống 1)
@@ -106,12 +114,13 @@ CREATE TABLE transactions (
 );
 
 -- Reaper / dashboard chỉ quan tâm giao dịch chưa kết thúc -> partial index nhỏ
-CREATE INDEX idx_tx_active ON transactions (status, updated_at)
+CREATE INDEX IF NOT EXISTS idx_tx_active ON transactions (status, updated_at)
   WHERE status IN ('PENDING','PROCESSING','UNKNOWN','DEAD_LETTERED');
-CREATE INDEX idx_tx_lease_expiry ON transactions (lease_expires_at)
+CREATE INDEX IF NOT EXISTS idx_tx_lease_expiry ON transactions (lease_expires_at)
   WHERE status = 'PROCESSING';
-CREATE INDEX idx_tx_source_created ON transactions (source_account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tx_source_created ON transactions (source_account_id, created_at DESC);
 
+DROP TRIGGER IF EXISTS trg_transactions_updated_at ON transactions;
 CREATE TRIGGER trg_transactions_updated_at
   BEFORE UPDATE ON transactions FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
@@ -148,6 +157,7 @@ BEGIN
   RETURN NEW;
 END $$;
 
+DROP TRIGGER IF EXISTS trg_transactions_guard ON transactions;
 CREATE TRIGGER trg_transactions_guard
   BEFORE UPDATE ON transactions FOR EACH ROW EXECUTE FUNCTION transactions_guard();
 
@@ -177,8 +187,18 @@ BEGIN
   RETURN NULL;
 END $$;
 
+-- AUD-P1-15: trước đây chỉ có AFTER UPDATE, nên INSERT trực tiếp với
+-- status='COMPLETED' lọt lưới. Hai trigger (INSERT + UPDATE) dùng chung
+-- một hàm; DEFERRABLE INITIALLY DEFERRED để bút toán ghi sau vẫn kịp.
+DROP TRIGGER IF EXISTS trg_transactions_completed_ledger ON transactions;
 CREATE CONSTRAINT TRIGGER trg_transactions_completed_ledger
   AFTER UPDATE OF status ON transactions
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION transactions_assert_completed_ledger();
+
+DROP TRIGGER IF EXISTS trg_transactions_completed_ledger_insert ON transactions;
+CREATE CONSTRAINT TRIGGER trg_transactions_completed_ledger_insert
+  AFTER INSERT ON transactions
   DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION transactions_assert_completed_ledger();
 
@@ -186,7 +206,7 @@ CREATE CONSTRAINT TRIGGER trg_transactions_completed_ledger
 -- 3. transaction_events — lịch sử trạng thái (append-only), tự ghi bằng trigger
 --    App chỉ cần: SET LOCAL app.actor = 'worker-3';  đầu mỗi transaction
 -- ---------------------------------------------------------------------
-CREATE TABLE transaction_events (
+CREATE TABLE IF NOT EXISTS transaction_events (
   id             bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   transaction_id uuid        NOT NULL REFERENCES transactions (id),
   from_status    text,
@@ -195,10 +215,17 @@ CREATE TABLE transaction_events (
   fencing_token  bigint,
   created_at     timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_tx_events_tx ON transaction_events (transaction_id, id);
+CREATE INDEX IF NOT EXISTS idx_tx_events_tx ON transaction_events (transaction_id, id);
 
+DROP TRIGGER IF EXISTS trg_tx_events_immutable ON transaction_events;
 CREATE TRIGGER trg_tx_events_immutable
   BEFORE UPDATE OR DELETE ON transaction_events FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
+
+-- AUD-P1-21: lịch sử trạng thái phải append-only cả với TRUNCATE,
+-- giống ledger_entries. (Fixture test tắt trigger này trong lúc dọn dẹp.)
+DROP TRIGGER IF EXISTS trg_tx_events_no_truncate ON transaction_events;
+CREATE TRIGGER trg_tx_events_no_truncate
+  BEFORE TRUNCATE ON transaction_events FOR EACH STATEMENT EXECUTE FUNCTION forbid_mutation();
 
 CREATE OR REPLACE FUNCTION transactions_audit() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -217,6 +244,7 @@ BEGIN
   RETURN NULL;
 END $$;
 
+DROP TRIGGER IF EXISTS trg_transactions_audit ON transactions;
 CREATE TRIGGER trg_transactions_audit
   AFTER INSERT OR UPDATE OF status, fencing_token ON transactions
   FOR EACH ROW EXECUTE FUNCTION transactions_audit();
@@ -224,7 +252,7 @@ CREATE TRIGGER trg_transactions_audit
 -- ---------------------------------------------------------------------
 -- 4. ledger_entries — sổ cái append-only (tình huống 3: chặn ghi 2 lần)
 -- ---------------------------------------------------------------------
-CREATE TABLE ledger_entries (
+CREATE TABLE IF NOT EXISTS ledger_entries (
   id             bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   transaction_id uuid        NOT NULL REFERENCES transactions (id),
   entry_type     text        NOT NULL CHECK (entry_type IN ('DEBIT','CREDIT')),
@@ -239,10 +267,12 @@ CREATE TABLE ledger_entries (
   CONSTRAINT fk_ledger_account FOREIGN KEY (account_id, currency)
     REFERENCES accounts (id, currency)
 );
-CREATE INDEX idx_ledger_account ON ledger_entries (account_id, id);
+CREATE INDEX IF NOT EXISTS idx_ledger_account ON ledger_entries (account_id, id);
 
+DROP TRIGGER IF EXISTS trg_ledger_immutable ON ledger_entries;
 CREATE TRIGGER trg_ledger_immutable
   BEFORE UPDATE OR DELETE ON ledger_entries FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
+DROP TRIGGER IF EXISTS trg_ledger_no_truncate ON ledger_entries;
 CREATE TRIGGER trg_ledger_no_truncate
   BEFORE TRUNCATE ON ledger_entries FOR EACH STATEMENT EXECUTE FUNCTION forbid_mutation();
 
@@ -284,6 +314,7 @@ BEGIN
   RETURN NULL;
 END $$;
 
+DROP TRIGGER IF EXISTS trg_ledger_balanced ON ledger_entries;
 CREATE CONSTRAINT TRIGGER trg_ledger_balanced
   AFTER INSERT ON ledger_entries
   DEFERRABLE INITIALLY DEFERRED
@@ -293,7 +324,7 @@ CREATE CONSTRAINT TRIGGER trg_ledger_balanced
 -- 5. outbox_events — Transactional Outbox (tình huống 2)
 --    Ghi CÙNG transaction DB với bảng transactions. id dùng làm AMQP message_id.
 -- ---------------------------------------------------------------------
-CREATE TABLE outbox_events (
+CREATE TABLE IF NOT EXISTS outbox_events (
   id               uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
   aggregate_id     uuid        NOT NULL REFERENCES transactions (id),
   event_type       text        NOT NULL,            -- payment.requested | payment.completed ...
@@ -308,16 +339,20 @@ CREATE TABLE outbox_events (
 );
 
 -- Sweeper poll: index partial chỉ chứa dòng chưa publish => luôn nhỏ
-CREATE INDEX idx_outbox_unpublished ON outbox_events (next_attempt_at, created_at)
+CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox_events (next_attempt_at, created_at)
   WHERE published_at IS NULL;
 -- Reaper: "giao dịch này đã có event gần đây chưa?"
-CREATE INDEX idx_outbox_aggregate ON outbox_events (aggregate_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_outbox_aggregate ON outbox_events (aggregate_id, created_at DESC);
 
 -- ---------------------------------------------------------------------
 -- 6. dead_letter_messages — kho lưu bản tin chết (tình huống 4)
 --    Cho phép điều tra + redrive; payload lưu nguyên bytes vì có thể không phải JSON hợp lệ
 -- ---------------------------------------------------------------------
-CREATE TABLE dead_letter_messages (
+-- AUD-P2-04: payload/header bị chặn ở 64 KiB (cùng ngưỡng với
+-- ck_outbox_payload_size) để poison message 1 MiB không phình DB.
+-- AUD-P1-11: UNIQUE(message_id) làm chốt cuối cho de-dup khi nhiều
+-- consumer cùng ghi (NULL message_id vẫn cho phép nhiều dòng).
+CREATE TABLE IF NOT EXISTS dead_letter_messages (
   id              bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   message_id      text,                              -- NULL nếu header cũng hỏng
   transaction_id  uuid        REFERENCES transactions (id),   -- NULL nếu không đọc được
@@ -331,9 +366,38 @@ CREATE TABLE dead_letter_messages (
   resolved_at     timestamptz,
   resolved_by     text,
   resolution_note text,
-  CONSTRAINT ck_dlm_resolved CHECK ((status = 'OPEN') = (resolved_at IS NULL))
+  CONSTRAINT ck_dlm_resolved CHECK ((status = 'OPEN') = (resolved_at IS NULL)),
+  CONSTRAINT ck_dlm_payload_size CHECK (octet_length(payload) <= 65536),
+  CONSTRAINT ck_dlm_headers_size CHECK (octet_length(headers::text) <= 65536),
+  CONSTRAINT uq_dlm_message_id UNIQUE (message_id)
 );
-CREATE INDEX idx_dlm_open ON dead_letter_messages (received_at) WHERE status = 'OPEN';
+CREATE INDEX IF NOT EXISTS idx_dlm_open ON dead_letter_messages (received_at) WHERE status = 'OPEN';
+
+-- Bổ sung constraint cho database đã tạo bằng phiên bản cũ của file này
+-- (AUD-P1-13: chạy lại phải idempotent, nên không dùng ALTER ADD thẳng).
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'dead_letter_messages'::regclass AND conname = 'uq_dlm_message_id'
+  ) THEN
+    ALTER TABLE dead_letter_messages ADD CONSTRAINT uq_dlm_message_id UNIQUE (message_id);
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'dead_letter_messages'::regclass AND conname = 'ck_dlm_payload_size'
+  ) THEN
+    ALTER TABLE dead_letter_messages
+      ADD CONSTRAINT ck_dlm_payload_size CHECK (octet_length(payload) <= 65536);
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'dead_letter_messages'::regclass AND conname = 'ck_dlm_headers_size'
+  ) THEN
+    ALTER TABLE dead_letter_messages
+      ADD CONSTRAINT ck_dlm_headers_size CHECK (octet_length(headers::text) <= 65536);
+  END IF;
+END $$;
 
 -- ---------------------------------------------------------------------
 -- 7. provider_attempts — MỞ RỘNG: gọi cổng thanh toán / ngân hàng bên ngoài
@@ -341,7 +405,7 @@ CREATE INDEX idx_dlm_open ON dead_letter_messages (received_at) WHERE status = '
 --    để Reaper/Reconciler đối soát với provider (trạng thái UNKNOWN).
 --    provider_request_id = transactions.id => provider tự khử trùng lặp.
 -- ---------------------------------------------------------------------
-CREATE TABLE provider_attempts (
+CREATE TABLE IF NOT EXISTS provider_attempts (
   id                  bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   transaction_id      uuid        NOT NULL REFERENCES transactions (id),
   fencing_token       bigint      NOT NULL,
@@ -355,11 +419,37 @@ CREATE TABLE provider_attempts (
   CONSTRAINT uq_provider_attempt UNIQUE (transaction_id, fencing_token)
 );
 
+-- AUD-P2-10: bằng chứng provider phải bất biến sau khi giao dịch đã
+-- chốt (COMPLETED/FAILED). Worker zombie/bug không được UPDATE hay
+-- DELETE một attempt của giao dịch đã terminal.
+CREATE OR REPLACE FUNCTION provider_attempts_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_tx      uuid;
+  v_status  text;
+BEGIN
+  v_tx := CASE WHEN TG_OP = 'DELETE' THEN OLD.transaction_id ELSE NEW.transaction_id END;
+  SELECT status INTO v_status FROM transactions WHERE id = v_tx;
+  IF v_status IN ('COMPLETED','FAILED') THEN
+    RAISE EXCEPTION 'provider_attempts % is not allowed: transaction % already %',
+      TG_OP, v_tx, v_status USING ERRCODE = 'integrity_constraint_violation';
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS trg_provider_attempt_guard ON provider_attempts;
+CREATE TRIGGER trg_provider_attempt_guard
+  BEFORE UPDATE OR DELETE ON provider_attempts
+  FOR EACH ROW EXECUTE FUNCTION provider_attempts_guard();
+
 -- ---------------------------------------------------------------------
 -- 8. View vận hành / kiểm tra bất biến (export sang Prometheus metrics)
 -- ---------------------------------------------------------------------
 -- Giao dịch cần chú ý (SRE dashboard + alert). Dùng updated_at để tránh báo giả sau redrive.
-CREATE VIEW v_stuck_transactions AS
+CREATE OR REPLACE VIEW v_stuck_transactions AS
 SELECT id, status, attempt_count, lease_owner, lease_expires_at, created_at, updated_at,
        now() - updated_at AS stuck_for
 FROM transactions
@@ -368,7 +458,7 @@ WHERE (status = 'PENDING'    AND updated_at       < now() - interval '5 minutes'
    OR  status IN ('UNKNOWN','DEAD_LETTERED');
 
 -- Phải LUÔN rỗng: số dư cache khác tổng bút toán
-CREATE VIEW v_account_balance_mismatch AS
+CREATE OR REPLACE VIEW v_account_balance_mismatch AS
 SELECT a.id AS account_id,
        a.balance_minor AS cached_balance,
        COALESCE(l.net, 0) AS ledger_balance
@@ -381,7 +471,7 @@ LEFT JOIN (
 WHERE a.balance_minor <> COALESCE(l.net, 0);
 
 -- Phải LUÔN rỗng: giao dịch COMPLETED nhưng thiếu/thừa bút toán, hoặc ngược lại
-CREATE VIEW v_ledger_orphans AS
+CREATE OR REPLACE VIEW v_ledger_orphans AS
 SELECT t.id AS transaction_id, t.status, count(l.id) AS entries
 FROM transactions t
 LEFT JOIN ledger_entries l ON l.transaction_id = t.id

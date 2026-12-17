@@ -25,7 +25,10 @@ JSON schema (all keys always present, empty string when unknown):
 
 Sensitive data: only the allow-listed fields above are emitted. Arbitrary
 ``extra`` values (potentially card numbers, payloads, tokens) are not
-copied into the output, and known-sensitive keys are redacted defensively.
+copied into the output. The two fields that *are* free text — ``event``
+and ``exception`` — are passed through ``_redact`` before they reach the
+formatter, which masks known-sensitive ``key=value`` pairs (password,
+cvv, card_number, token, ...) and Luhn-valid 13-19 digit card numbers.
 
 ``transaction_id`` resolution order: an explicit
 ``extra={"transaction_id": ...}`` on the log call, else a ``tx=<uuid>``
@@ -74,8 +77,91 @@ _SENSITIVE_KEYS = frozenset(
         "pan",
         "cvv",
         "account_number",
+        "cvv2",
+        "cvc",
+        "card_no",
+        "pin",
+        "access_token",
+        "client_secret",
+        "private_key",
+        "ssn",
+        "security_code",
     }
 )
+
+_REDACTED = "[REDACTED]"
+
+# ``key=value`` / ``"key": value`` forms of the names above. The rendered
+# message and the traceback are free text, so allow-listing fields alone
+# does not stop a call site from interpolating a credential or a PAN
+# into them (AUD-P1-18).
+#
+# AUD-P4-01: the value may be several space-separated tokens
+# (``authorization: Bearer <token>``, ``card_number=4539 1488 0343
+# 6460``). Each continuation token is rejected when it is immediately
+# followed by ``=``/``:`` -- that is the next ``key=`` pair, and
+# swallowing its key would orphan its value into the log (observed:
+# ``cvv=123`` lost its key and leaked ``123``). The replacement is
+# skipped when the value is already ``[REDACTED]`` so a second redaction
+# pass (filter then formatter) is idempotent instead of emitting
+# ``[REDACTED]]``.
+_SENSITIVE_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b("
+    + "|".join(sorted(_SENSITIVE_KEYS))
+    + r")\b([\"']?\s*[=:]\s*[\"']?)"
+    # Possessive (++) so a token cannot be backtracked into when the
+    # lookahead fails: without it ``password`` would match as ``passwor``
+    # and leak ``d=hunter2``.
+    r"([^\s\"',;)}\]]++(?:\s+[^\s\"',;)}\[\]=]++(?!\s*[=:]))*)"
+)
+
+
+def _mask_sensitive_value(match: re.Match[str]) -> str:
+    # group(3) stops before a closing bracket, so compare without it.
+    if match.group(3).startswith("[REDACTED"):
+        return match.group(0)  # already redacted by an earlier pass
+    return f"{match.group(1)}{match.group(2)}{_REDACTED}"
+
+# A maximal 13-19 digit run (optionally grouped with SPACES, the way
+# card numbers are printed) that passes the Luhn check is treated as a
+# card number. Dashes are deliberately not accepted as separators: that
+# keeps UUIDs (00000000-0000-...) and ISO dates out of the matcher,
+# since an all-zero digit run passes Luhn and would otherwise be masked.
+_PAN_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d ?){12,18}\d(?!\d)")
+
+
+def _luhn_ok(digits: str) -> bool:
+    total = 0
+    for index, char in enumerate(reversed(digits)):
+        value = int(char)
+        if index % 2 == 1:
+            value = value * 2 - 9 if value * 2 > 9 else value * 2
+        total += value
+    return total % 10 == 0
+
+
+def _redact_text(text: str) -> str:
+    """Mask sensitive ``key=value`` pairs and Luhn-valid PANs in free text.
+
+    Returns the input unchanged when nothing matches, so ordinary log
+    lines keep their exact wording.
+
+    AUD-P4-01: PANs are masked first so a space-grouped card number is
+    replaced as a whole before the ``key=value`` pass can consume only
+    its first group, and the ``key=value`` pass is idempotent because
+    production redacts twice (filter, then formatter).
+    """
+    if not text:
+        return text
+
+    def _mask_pan(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match.group(0))
+        if 13 <= len(digits) <= 19 and _luhn_ok(digits):
+            return _REDACTED
+        return match.group(0)
+
+    redacted = _PAN_CANDIDATE_RE.sub(_mask_pan, text)
+    return _SENSITIVE_ASSIGNMENT_RE.sub(_mask_sensitive_value, redacted)
 
 
 class _ContextFilter(logging.Filter):
@@ -104,9 +190,10 @@ class _ContextFilter(logging.Filter):
             self._instance_id if record.service == "worker" else ""
         )
 
+        raw_message = record.getMessage()
         tx_id = getattr(record, "transaction_id", None)
         if tx_id is None:
-            match = _TX_RE.search(record.getMessage())
+            match = _TX_RE.search(raw_message)
             tx_id = match.group(1) if match else "-"
         record.transaction_id = str(tx_id)  # type: ignore[attr-defined]
 
@@ -114,8 +201,14 @@ class _ContextFilter(logging.Filter):
         record.trace_id = get_trace_id()  # type: ignore[attr-defined]
         record.span_id = get_span_id()  # type: ignore[attr-defined]
         record.error_code = str(getattr(record, "error_code", "") or "")  # type: ignore[attr-defined]
+
+        # Redact here, once, so every formatter (json and legacy text)
+        # emits a masked message: `event` is free text and would
+        # otherwise bypass the field allow-list (AUD-P1-18).
+        record.msg = _redact(raw_message)  # type: ignore[assignment]
+        record.args = ()  # type: ignore[assignment]
         record.event = str(  # type: ignore[attr-defined]
-            getattr(record, "event", "") or record.getMessage()
+            _redact(str(getattr(record, "event", "") or raw_message))
         )
         return True
 
@@ -130,7 +223,9 @@ class JsonFormatter(logging.Formatter):
             "level": record.levelname,
             "service": getattr(record, "service", ""),
             "environment": getattr(record, "environment", ""),
-            "event": getattr(record, "event", None) or record.getMessage(),
+            "event": str(
+                _redact(getattr(record, "event", None) or record.getMessage())
+            ),
             "correlation_id": getattr(record, "correlation_id", ""),
             "trace_id": getattr(record, "trace_id", ""),
             "span_id": getattr(record, "span_id", ""),
@@ -141,14 +236,24 @@ class JsonFormatter(logging.Formatter):
             "instance_id": getattr(record, "instance_id", ""),
         }
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            # Tracebacks carry the same free-text risk as `event`
+            # (a logged payload, a provider response) (AUD-P1-18).
+            payload["exception"] = str(_redact(self.formatException(record.exc_info)))
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def _redact(value: Any, key: str = "") -> Any:
-    """Defensive redaction helper kept for callers that build extra dicts."""
-    if key.lower() in _SENSITIVE_KEYS:
-        return "[REDACTED]"
+    """Redact a structured value, or a free-text message (AUD-P1-18).
+
+    Strings are routed through :func:`_redact_text` so the rendered log
+    message and the traceback are masked too; dicts/lists are walked so
+    sensitive keys are replaced wherever they appear. This is the single
+    entry point the logging pipeline calls.
+    """
+    if key and key.lower() in _SENSITIVE_KEYS:
+        return _REDACTED
+    if isinstance(value, str):
+        return _redact_text(value)
     if isinstance(value, dict):
         return {str(k): _redact(v, str(k)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):

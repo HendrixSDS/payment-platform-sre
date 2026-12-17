@@ -58,6 +58,150 @@ def test_json_log_line_has_stable_fields_and_context():
     assert "exception" not in payload
 
 
+# ---------------------------------------------------------------------------
+# AUD-P1-18 -- free-text fields (event, exception) are redacted too
+# ---------------------------------------------------------------------------
+
+
+def test_event_message_with_credentials_is_redacted():
+    """`event` is free text: key=value credentials and PANs must be masked."""
+    record = logging.LogRecord(
+        "app.worker",
+        logging.INFO,
+        __file__,
+        1,
+        "provider call failed password=%s card_number=%s",
+        ("hunter2-secret", "4111111111111111"),
+        None,
+    )
+    with request_context("corr-redact-1", TRACE):
+        assert _ContextFilter("worker", "worker-1", "test").filter(record)
+        payload = json.loads(JsonFormatter().format(record))
+
+    message = payload["event"]
+    assert "hunter2-secret" not in message
+    assert "4111111111111111" not in message
+    assert "[REDACTED]" in message
+
+
+def test_exception_traceback_is_redacted():
+    """A traceback carrying a credential must not reach the log line."""
+    try:
+        raise RuntimeError("auth failed: api_key=super-secret-value")
+    except RuntimeError:
+        record = logging.LogRecord(
+            "app.worker",
+            logging.ERROR,
+            __file__,
+            1,
+            "boom",
+            (),
+            None,
+        )
+        record.exc_info = __import__("sys").exc_info()
+        with request_context("corr-redact-2", TRACE):
+            assert _ContextFilter("worker", "worker-1", "test").filter(record)
+            payload = json.loads(JsonFormatter().format(record))
+
+    exception = payload["exception"]
+    assert "super-secret-value" not in exception
+    assert "[REDACTED]" in exception
+
+
+def test_luhn_valid_pan_in_event_is_masked_but_plain_digits_are_kept():
+    record = logging.LogRecord(
+        "app.worker",
+        logging.INFO,
+        __file__,
+        1,
+        "pan=5500005555555559 and order 4111111111111112 total=1234",
+        (),
+        None,
+    )
+    with request_context("corr-redact-3", TRACE):
+        assert _ContextFilter("worker", "worker-1", "test").filter(record)
+        payload = json.loads(JsonFormatter().format(record))
+
+    message = payload["event"]
+    # 5500005555555559 passes Luhn and is masked; 4111111111111112 does
+    # not, so ordinary digit runs are left alone.
+    assert "5500005555555559" not in message
+    assert "4111111111111112" in message
+    assert "total=1234" in message
+
+
+# ---------------------------------------------------------------------------
+# AUD-P4-01 -- multi-token values and double-pass idempotency
+# ---------------------------------------------------------------------------
+
+
+def test_spaced_pan_and_cvv_after_sensitive_key_are_fully_masked():
+    """A space-grouped PAN must not leak its trailing groups.
+
+    The value matcher stops at whitespace, so before AUD-P4-01 only
+    ``4539`` was masked and ``1488 0343 6460`` stayed in the log.
+    """
+    record = logging.LogRecord(
+        "app.worker",
+        logging.INFO,
+        __file__,
+        1,
+        "card payment attempt card_number=%s cvv=123 password=%s",
+        ("4111 1111 1111 1111", "hunter2"),
+        None,
+    )
+    with request_context("corr-p4-01a", TRACE):
+        assert _ContextFilter("worker", "worker-1", "test").filter(record)
+        payload = json.loads(JsonFormatter().format(record))
+
+    message = payload["event"]
+    for fragment in ("4111", "1111", "123", "hunter2"):
+        assert fragment not in message, f"{fragment} leaked: {message}"
+    assert "[REDACTED]" in message
+
+
+def test_bearer_token_after_authorization_key_is_masked():
+    """``authorization: Bearer <token>`` must mask the token, not just Bearer."""
+    record = logging.LogRecord(
+        "app.worker",
+        logging.INFO,
+        __file__,
+        1,
+        "authorization: Bearer super-secret-token-xyz retry=1",
+        (),
+        None,
+    )
+    with request_context("corr-p4-01b", TRACE):
+        assert _ContextFilter("worker", "worker-1", "test").filter(record)
+        payload = json.loads(JsonFormatter().format(record))
+
+    message = payload["event"]
+    assert "super-secret-token-xyz" not in message
+    # The surrounding structure of the line is preserved.
+    assert "retry=1" in message
+    assert "[REDACTED]]" not in message
+
+
+def test_redaction_is_idempotent_across_filter_and_formatter():
+    """Filter and formatter both redact; the second pass must be a no-op."""
+    record = logging.LogRecord(
+        "app.worker",
+        logging.INFO,
+        __file__,
+        1,
+        "provider call failed api_key=sk_live_audit value",
+        (),
+        None)
+    with request_context("corr-p4-01c", TRACE):
+        assert _ContextFilter("worker", "worker-1", "test").filter(record)
+        payload = json.loads(JsonFormatter().format(record))
+
+    message = payload["event"]
+    assert "sk_live_audit" not in message
+    assert "[REDACTED]]" not in message  # no doubled bracket artifact
+    assert message.count("[REDACTED]") == 1
+
+
 def test_invalid_correlation_id_is_replaced_and_context_is_restored():
     with request_context("bad value\nwith newline") as correlation_id:
         assert correlation_id != "bad value\nwith newline"

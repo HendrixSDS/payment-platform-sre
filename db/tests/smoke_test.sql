@@ -156,8 +156,14 @@ WHERE id = '00000000-0000-0000-0000-0000000000a1' AND (allow_negative OR balance
 UPDATE accounts SET balance_minor = balance_minor - 600000 WHERE id = '00000000-0000-0000-0000-0000000000a1';
 
 -- ---------------------------------------------------------------------
+-- AUD-P1-17: trg_transactions_updated_at (BEFORE UPDATE) ghi lại
+-- updated_at = now() trên MỌI UPDATE, nên câu backdate cũ luôn bị ghi
+-- đè -> reaper INSERT 0 0 trong khi bước này vẫn được dán nhãn EXPECTED
+-- OK. Tắt trigger trong lúc dọn data, bật lại ngay sau đó.
 \echo '--- [T4] Reaper: giao dịch key-0000-0003 PENDING quá hạn, đã có outbox đã publish cũ (EXPECTED OK: sinh 1 event)'
+ALTER TABLE transactions DISABLE TRIGGER trg_transactions_updated_at;
 UPDATE transactions SET updated_at = now() - interval '10 minutes' WHERE id = '11111111-1111-1111-1111-111111111111';
+ALTER TABLE transactions ENABLE TRIGGER trg_transactions_updated_at;
 INSERT INTO outbox_events (aggregate_id, event_type, routing_key, payload)
 SELECT t.id, 'payment.requested', 'payment.process', jsonb_build_object('transaction_id', t.id, 'reason', 'reaper')
 FROM transactions t
@@ -168,6 +174,14 @@ WHERE ((t.status = 'PROCESSING' AND t.lease_expires_at < now() - interval '10 se
                      AND (o.published_at IS NULL OR o.published_at > now() - interval '5 minutes'))
 ORDER BY t.created_at LIMIT 100
 FOR UPDATE OF t SKIP LOCKED;
+
+-- Đúng 1 dòng phải được sinh; checker (Makefile + CI) đọc marker này.
+SELECT format('REAPER INSERTED: %s', count(*)) AS reaper_check
+FROM outbox_events
+WHERE aggregate_id = '11111111-1111-1111-1111-111111111111'
+  AND event_type = 'payment.requested'
+  AND payload ->> 'reason' = 'reaper' \gset
+\echo :reaper_check
 
 \echo '--- [T4] DLQ handler đánh dấu DEAD_LETTERED + tăng fencing_token + lưu bản tin (EXPECTED OK)'
 BEGIN;

@@ -160,8 +160,17 @@ async def _republish_to_retry(
     channel: AbstractChannel,
     message: AbstractIncomingMessage,
     tx_id: UUID,
+    settings: Settings,
 ) -> bool:
-    """Publish a copy to payment.retry with x-retry-count incremented."""
+    """Publish a copy to payment.retry with x-retry-count incremented.
+
+    Bounded by ``RABBITMQ_PUBLISH_TIMEOUT_SECONDS`` (AUD-P1-09): a
+    half-open broker connection would otherwise keep this await alive
+    forever while the delivery stays unacknowledged. On timeout the
+    publish outcome is ambiguous, so the caller NACKs with requeue and
+    the retry is published again on redelivery (safe: the worker is
+    idempotent and ``x-retry-count`` is recomputed per attempt).
+    """
     headers = dict(message.headers or {})
     headers["x-retry-count"] = _retry_count(message) + 1
     # Old messages may predate correlation propagation; give the retry
@@ -175,13 +184,24 @@ async def _republish_to_retry(
         headers=headers,
         content_type=message.content_type or "application/json",
     )
+    timeout = settings.rabbitmq_publish_timeout_seconds
     try:
         # Default exchange: routing key is the queue name itself. This
         # message then waits out the retry queue TTL (10s) and is
         # dead-lettered back to payment.process.
-        await channel.default_exchange.publish(
-            retry_message, routing_key="payment.retry", mandatory=True
+        await asyncio.wait_for(
+            channel.default_exchange.publish(
+                retry_message, routing_key="payment.retry", mandatory=True
+            ),
+            timeout=timeout,
         )
+    except TimeoutError:
+        logger.error(
+            "publish to payment.retry timed out after %.1fs tx=%s; nacking for redelivery",
+            timeout,
+            tx_id,
+        )
+        return False
     except Exception:
         logger.exception("failed to publish to payment.retry tx=%s", tx_id)
         return False
@@ -189,7 +209,11 @@ async def _republish_to_retry(
 
 
 async def _handle_transient(
-    channel: AbstractChannel, message: AbstractIncomingMessage, tx_id: UUID, reason: str
+    settings: Settings,
+    channel: AbstractChannel,
+    message: AbstractIncomingMessage,
+    tx_id: UUID,
+    reason: str,
 ) -> None:
     """Temporary-failure path: retry via payment.retry, else reject."""
     if _retry_count(message) >= 5:
@@ -197,7 +221,7 @@ async def _handle_transient(
         TRANSACTIONS_TOTAL.labels(status="dead_lettered").inc()
         await message.reject(requeue=False)
         return
-    if await _republish_to_retry(channel, message, tx_id):
+    if await _republish_to_retry(channel, message, tx_id, settings):
         logger.info("tx=%s handed to payment.retry reason=%s", tx_id, reason)
         TRANSACTIONS_TOTAL.labels(status="retry").inc()
         await message.ack()
@@ -448,7 +472,7 @@ async def _handle_message(
         token = await _claim(db, settings, tx_id)
     except Exception:
         logger.exception("claim failed tx=%s; treating as transient", tx_id)
-        await _handle_transient(channel, message, tx_id, "claim_error")
+        await _handle_transient(settings, channel, message, tx_id, "claim_error")
         return
 
     if token is None:
@@ -456,7 +480,7 @@ async def _handle_message(
             row = await _read_state(db, settings, tx_id)
         except Exception:
             logger.exception("state read failed tx=%s; treating as transient", tx_id)
-            await _handle_transient(channel, message, tx_id, "state_read_error")
+            await _handle_transient(settings, channel, message, tx_id, "state_read_error")
             return
         if row is None:
             logger.warning("transaction %s does not exist; rejecting to DLQ", tx_id)
@@ -471,7 +495,7 @@ async def _handle_message(
             return
         # PROCESSING with a live lease (or a just-reset PENDING): let
         # payment.retry hold it for 10s instead of spinning here.
-        await _handle_transient(channel, message, tx_id, "lease_busy")
+        await _handle_transient(settings, channel, message, tx_id, "lease_busy")
         return
 
     # 3) Claimed: heartbeat keeps the lease; losing it cancels us.
@@ -508,7 +532,7 @@ async def _handle_message(
     except Exception:
         await _stop_heartbeat()
         logger.exception("processing failed tx=%s; treating as transient", tx_id)
-        await _handle_transient(channel, message, tx_id, "processing_error")
+        await _handle_transient(settings, channel, message, tx_id, "processing_error")
         return
 
     await _stop_heartbeat()

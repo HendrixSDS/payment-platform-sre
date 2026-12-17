@@ -88,7 +88,7 @@ async def test_outbox_crash_after_confirm_republishes_same_message_id(
                 outbox_id,
                 tx_id,
                 routing_key,
-                '{"transaction_id": "%s", "v": 1}' % tx_id,
+                f'{{"transaction_id": "{tx_id}", "v": 1}}',
             ),
         )
 
@@ -109,10 +109,10 @@ async def test_outbox_crash_after_confirm_republishes_same_message_id(
 
         first = await asyncio.wait_for(queue.get(no_ack=False), timeout=5)
         assert first.message_id == str(outbox_id)
-        expected_body = json.dumps(
-            {"transaction_id": str(tx_id), "v": 1}, separators=(",", ":")
-        ).encode()
-        assert first.body == expected_body
+        # Compare JSON semantics, not bytes: jsonb does not preserve key
+        # insertion order, so a byte-exact expectation is over-specified
+        # (AUD-P1-06).
+        assert json.loads(first.body) == {"transaction_id": str(tx_id), "v": 1}
 
         # 2) The retry passes the backoff and publishes the same row
         #    again with the same message_id.

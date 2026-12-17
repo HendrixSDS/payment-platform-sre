@@ -130,6 +130,14 @@ jobs:
               failures.append(f"expected at least 2 empty invariant views, got {empty_views}")
           if not re.search(r"total_balance[^\n]*\n[^\n]*\n\s*0\s*\n", out):
               failures.append("total balance invariant (must be 0) not found in smoke output")
+          # AUD-P1-17: the reaper step must actually insert a row; a
+          # backdate that the set_updated_at trigger overwrites leaves
+          # this at 0 while the step is still labelled EXPECTED OK.
+          if not re.search(r"^REAPER INSERTED: 1$", out, re.MULTILINE):
+              failures.append(
+                  "reaper step did not insert exactly 1 outbox event "
+                  "(look for 'REAPER INSERTED: 1' in smoke output)"
+              )
 
           if failures:
               print("SMOKE CHECK FAILED:")
@@ -138,6 +146,84 @@ jobs:
               sys.exit(1)
           print("SMOKE CHECK PASSED: all EXPECTED OK steps succeeded, all EXPECTED ERROR steps failed as required")
           PY
+
+      # Step 1b: the CI RabbitMQ service is a bare broker. Load the same
+      # definitions file the local stack mounts, then assert the
+      # exchange/queues/bindings exist, so pytest reaches the broker
+      # tests against the deployed topology instead of failing with
+      # ChannelNotFoundEntity (AUD-P1-05).
+      - name: Step 1b - load RabbitMQ topology and smoke it
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf -u guest:guest http://localhost:15672/api/health/checks/alarms > /dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          curl -sf -u guest:guest -H 'content-type: application/json' \
+            -X POST --data-binary @infra/local/rabbitmq/definitions.json \
+            http://localhost:15672/api/definitions
+          python3 - <<'PY'
+          import base64
+          import json
+          import sys
+          import urllib.request
+
+          auth = base64.b64encode(b"guest:guest").decode()
+
+
+          def get(path):
+              request = urllib.request.Request(
+                  "http://localhost:15672/api" + path,
+                  headers={"Authorization": "Basic " + auth},
+              )
+              with urllib.request.urlopen(request, timeout=10) as response:
+                  return json.load(response)
+
+
+          exchanges = {item["name"] for item in get("/exchanges")}
+          queues = {item["name"] for item in get("/queues")}
+          bindings = get("/bindings")
+
+          failures = []
+          for name in ("payment.exchange", "payment.dlx"):
+              if name not in exchanges:
+                  failures.append(f"missing exchange {name}")
+          for name in ("payment.process", "payment.retry", "payment.dlq", "payment.events"):
+              if name not in queues:
+                  failures.append(f"missing queue {name}")
+          if not any(
+              item["source"] == "payment.exchange"
+              and item["destination"] == "payment.process"
+              and item["destination_type"] == "queue"
+              for item in bindings
+          ):
+              failures.append("missing binding payment.exchange -> payment.process")
+
+          if failures:
+              print("TOPOLOGY CHECK FAILED:")
+              for failure in failures:
+                  print(f"  - {failure}")
+              sys.exit(1)
+          print(
+              "TOPOLOGY CHECK PASSED: exchange, queues and bindings match "
+              "infra/local/rabbitmq/definitions.json"
+          )
+          PY
+
+      # Step 1c: the suite TRUNCATEs business tables before every test,
+      # so it must never run against the `payment` database the smoke
+      # step just used (AUD-P1-02). Create a dedicated payment_test
+      # database and hand it to Step 2 via GITHUB_ENV; conftest.py
+      # refuses any DSN whose database name does not look like a test DB.
+      - name: Step 1c - create isolated test database
+        run: |
+          psql "postgresql://payment:payment@localhost:5432/postgres" -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS payment_test;" \
+            -c "CREATE DATABASE payment_test;"
+          psql "postgresql://payment:payment@localhost:5432/payment_test" -v ON_ERROR_STOP=1 \
+            -f db/migrations/001_init.sql
+          echo "DATABASE_URL=postgresql://payment:payment@localhost:5432/payment_test" >> "$GITHUB_ENV"
 
       # Step 2: lint + integration tests against the service containers.
       - name: Step 2 - ruff and pytest

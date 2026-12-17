@@ -8,9 +8,17 @@
 # Expect: the transaction is observed in UNKNOWN with exactly ONE
 #         provider_attempts row (status TIMEOUT, provider_request_id =
 #         transaction_id, so the provider recorded the charge exactly
-#         once). The workers are then restored to normal and the
-#         reconciler (15s tick) settles UNKNOWN -> COMPLETED by writing
-#         the ledger itself; the attempt journal still shows 1 attempt.
+#         once). The workers are then restored to normal: under
+#         AUD-P2-01 the reconciler must NOT settle the row while the
+#         only evidence is an ambiguous TIMEOUT (it stays UNKNOWN and
+#         visible in v_stuck_transactions). Only explicit provider
+#         evidence lets it settle UNKNOWN -> COMPLETED by writing the
+#         ledger itself -- simulated here as a status answer because
+#         this lab has no PSP status endpoint; the attempt journal
+#         still shows 1 attempt.
+#         (AUD-P4-02: the previous version waited for COMPLETED on the
+#         ambiguous TIMEOUT alone, i.e. the pre-AUD-P2-01 behaviour;
+#         that version was never executed before Phase 4.)
 #
 # Duration: ~30-60s. Exit code 0 = scenario passed.
 
@@ -60,8 +68,29 @@ assert_eq "provider_attempts status for the timed-out charge" "$attempts" "TIMEO
 attempt_count=$(psql_scalar "SELECT count(*) FROM provider_attempts WHERE transaction_id = '$TX_ID';")
 assert_eq "provider recorded the charge exactly once" "$attempt_count" "1"
 
-log "Restoring workers (CHAOS_PROVIDER_TIMEOUT=false); reconciler must now settle UNKNOWN ..."
+log "Restoring workers (CHAOS_PROVIDER_TIMEOUT=false) ..."
 restore_workers
+
+# AUD-P2-01 / AUD-P4-02: while the only evidence is an ambiguous
+# TIMEOUT the reconciler must leave the row UNKNOWN. Its unknown branch
+# touches updated_at on every tick, so wait for at least one fresh
+# evaluation and require the status to be unchanged.
+T0=$(psql_scalar "SELECT updated_at FROM transactions WHERE id = '$TX_ID';")
+wait_for_value "reconciler re-evaluated the row without inventing an outcome" \
+  "SELECT CASE WHEN status = 'UNKNOWN' AND updated_at > '$T0'::timestamptz THEN 'yes' ELSE 'no' END FROM transactions WHERE id = '$TX_ID';" \
+  "yes" 40
+pass "row still UNKNOWN on ambiguous TIMEOUT evidence (AUD-P2-01)"
+
+stuck=$(psql_scalar "SELECT count(*) FROM v_stuck_transactions WHERE id = '$TX_ID';")
+assert_eq "UNKNOWN row visible in v_stuck_transactions" "$stuck" "1"
+
+# The lab has no PSP status endpoint: simulate the explicit provider
+# answer (DESIGN.md section 6: "đối soát cho thấy provider đã xử lý").
+# The evidence row may be updated because the transaction is not
+# terminal yet (provider_attempts_guard allows it pre-terminal).
+log "Simulating the explicit provider status answer (SUCCEEDED) ..."
+answered=$(psql_scalar "UPDATE provider_attempts SET status = 'SUCCEEDED', responded_at = now() WHERE transaction_id = '$TX_ID' RETURNING status;")
+assert_eq "provider evidence now explicit" "$answered" "SUCCEEDED"
 
 wait_tx_status "$TX_ID" "COMPLETED" 60
 

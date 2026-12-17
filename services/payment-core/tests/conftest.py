@@ -35,6 +35,44 @@ DATABASE_URL = os.environ.get(
 )
 RABBITMQ_URL = os.environ.get("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
 
+
+# --- AUD-P1-02: refuse to run against a live database ----------------------
+# The autouse reset fixture TRUNCATEs every business table before each
+# test. Running the suite against the application's own database (what
+# the documented ``make test`` target did) destroys real data, so the
+# session refuses to start unless the target database name looks like a
+# throwaway test database. ``PAYMENT_TESTS_ALLOW_DB=<name>`` is the
+# explicit escape hatch for a deliberately disposable database whose
+# name does not contain "test" (e.g. a one-off CI container DB).
+
+
+def database_name(url: str) -> str:
+    """Database component of a DSN (path, minus any query string)."""
+    return urlsplit(url).path.lstrip("/").split("?")[0]
+
+
+def require_isolated_database(url: str) -> None:
+    """Raise unless ``url`` points at a database that may be wiped."""
+    name = database_name(url)
+    if not name:
+        raise RuntimeError(f"DATABASE_URL has no database name: {url!r}")
+    allowed = os.environ.get("PAYMENT_TESTS_ALLOW_DB", "")
+    if "test" in name.lower() or allowed == name:
+        return
+    raise RuntimeError(
+        f"refusing to run the test suite against database {name!r}: every test "
+        "truncates the business tables first (AUD-P1-02). Point DATABASE_URL at "
+        "a database whose name contains 'test' (e.g. payment_test), or set "
+        f"PAYMENT_TESTS_ALLOW_DB={name} if that database is disposable."
+    )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _enforce_isolated_database() -> None:
+    # Session scope: runs before the function-scoped reset fixture can
+    # truncate anything.
+    require_isolated_database(DATABASE_URL)
+
 _TRUNCATE_SQL = (
     "TRUNCATE ledger_entries, transaction_events, dead_letter_messages, "
     "provider_attempts, outbox_events, transactions CASCADE"
@@ -117,16 +155,22 @@ async def db(settings: Settings) -> AsyncIterator[Database]:
 async def reset_database(db: Database) -> None:
     """Truncate all business tables and restore the seed state.
 
-    ``ledger_entries`` carries a ``BEFORE TRUNCATE`` trigger that
-    blocks truncation (append-only guard), so test cleanup — running
-    as the table owner — disables that one trigger for the duration
-    of the truncate and re-enables it in the same transaction. The
-    guard itself is verified by test_db_guards.py.
+    ``ledger_entries`` and ``transaction_events`` carry ``BEFORE
+    TRUNCATE`` guards that block truncation (append-only guard), so test
+    cleanup — running as the table owner — disables those two triggers
+    for the duration of the truncate and re-enables them in the same
+    transaction. The guards themselves are verified by test_db_guards.py.
     """
     async with db.transaction(actor="test-cleanup") as conn:
         await conn.execute("ALTER TABLE ledger_entries DISABLE TRIGGER trg_ledger_no_truncate")
+        await conn.execute(
+            "ALTER TABLE transaction_events DISABLE TRIGGER trg_tx_events_no_truncate"
+        )
         await conn.execute(_TRUNCATE_SQL)
         await conn.execute("ALTER TABLE ledger_entries ENABLE TRIGGER trg_ledger_no_truncate")
+        await conn.execute(
+            "ALTER TABLE transaction_events ENABLE TRIGGER trg_tx_events_no_truncate"
+        )
         await conn.execute("DELETE FROM accounts")
         for statement in _SEED_STATEMENTS:
             await conn.execute(statement)

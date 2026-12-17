@@ -133,8 +133,10 @@ async def test_bidirectional_transfer_is_deadlock_free_and_balanced(db: Database
 
             barrier = asyncio.Barrier(2)
 
-            async def commit(tx_id: UUID, token: int, worker_settings) -> str:
-                await barrier.wait()
+            async def commit(
+                tx_id: UUID, token: int, worker_settings, *, _barrier=barrier
+            ) -> str:
+                await _barrier.wait()
                 return await asyncio.wait_for(
                     _commit_ledger(worker_db, worker_settings, tx_id, token),
                     timeout=5,

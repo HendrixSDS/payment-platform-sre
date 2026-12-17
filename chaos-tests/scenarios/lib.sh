@@ -124,8 +124,10 @@ reset_database() {
     -U "$POSTGRES_USER" -d "$POSTGRES_DB" <<'SQL'
 BEGIN;
 ALTER TABLE ledger_entries DISABLE TRIGGER trg_ledger_no_truncate;
+ALTER TABLE transaction_events DISABLE TRIGGER trg_tx_events_no_truncate;
 TRUNCATE ledger_entries, transaction_events, dead_letter_messages,
          provider_attempts, outbox_events, transactions CASCADE;
+ALTER TABLE transaction_events ENABLE TRIGGER trg_tx_events_no_truncate;
 ALTER TABLE ledger_entries ENABLE TRIGGER trg_ledger_no_truncate;
 DELETE FROM accounts;
 SET LOCAL app.actor = 'chaos-reset';

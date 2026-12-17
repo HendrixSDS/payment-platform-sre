@@ -5,11 +5,14 @@ writes to the isolated PostgreSQL database. While the worker is inside
 its post-claim delay (a deterministic stand-in for provider latency),
 the test sends SIGTERM and asserts:
 
-* the AMQP delivery is still unacknowledged while the transaction is
-  PROCESSING (no ACK before the DB commit);
-* the worker drains the in-flight message, commits the ledger, ACKs it,
-  and only then closes the PostgreSQL pool (exit code 0);
-* the queue is empty afterwards, so the broker does not redeliver an
+* the row stays PROCESSING — observed in the database, not in
+  eventually-consistent broker statistics — from SIGTERM until the
+  drain finishes, so no ACK/commit can be mistaken for an early
+  completion (AUD-P1-07);
+* the worker drains the in-flight message, commits the ledger, and only
+  then closes the PostgreSQL pool (exit code 0, log ordering);
+* the queue is empty afterwards — polled, because management stats lag
+  behind process exit — so the broker does not redeliver an
   already-committed payment;
 * the accounting invariants still hold.
 """
@@ -20,7 +23,6 @@ import asyncio
 import json
 import os
 import signal
-import subprocess
 import sys
 from pathlib import Path
 from uuid import uuid4
@@ -32,7 +34,27 @@ from conftest import ALICE_ID, DATABASE_URL, MERCHANT_ID, queue_metrics
 from app.common.db import Database
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-SCHEMA_PATH = BASE_DIR.parents[1] / "contracts" / "payment-event.schema.json"
+
+
+def _find_event_schema() -> Path:
+    """Locate ``contracts/payment-event.schema.json`` in any layout.
+
+    The tests run from a checkout (``services/payment-core`` -> repo
+    root two levels up) and from the audit container, where the service
+    is mounted at ``/source`` and the contracts at ``/contracts``.
+    ``BASE_DIR.parents[1]`` raises ``IndexError`` on the shallow mount,
+    so walk up from this file instead and fall back to a path that
+    simply does not exist (the caller skips the env var then).
+    """
+    here = Path(__file__).resolve()
+    for parent in (here.parent, *here.parents):
+        candidate = parent / "contracts" / "payment-event.schema.json"
+        if candidate.is_file():
+            return candidate
+    return Path("/nonexistent/payment-event.schema.json")
+
+
+SCHEMA_PATH = _find_event_schema()
 
 
 async def _wait_for_status(
@@ -51,23 +73,30 @@ async def _wait_for_status(
     raise AssertionError(f"transaction {tx_id} never reached {expected}")
 
 
-async def _wait_for_unacked(
-    rabbitmq_url: str, vhost: str, queue: str, timeout: float = 10
-) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while asyncio.get_running_loop().time() < deadline:
-        depth = await queue_metrics(rabbitmq_url, vhost, queue)
-        if depth["messages_unacknowledged"] >= 1:
-            return
-        await asyncio.sleep(0.1)
-    raise AssertionError("the worker never held an unacknowledged delivery")
-
-
 async def _scalar(db: Database, sql: str, params: tuple = ()) -> object:
     async with db.transaction(actor="test-assert") as conn:
         cursor = await conn.execute(sql, params)
         row = await cursor.fetchone()
         return None if row is None else next(iter(row.values()))
+
+
+async def _wait_for_final_queue_state(
+    rabbitmq_url: str, vhost: str, queue: str, timeout: float = 10
+) -> dict:
+    """Poll until the management API reports the queue drained.
+
+    Statistics are eventually consistent: reading them once immediately
+    after process exit can still show the just-ACKed delivery as
+    unacknowledged (AUD-P1-07), so poll with a deadline instead.
+    """
+    deadline = asyncio.get_running_loop().time() + timeout
+    depth = {"messages_ready": -1, "messages_unacknowledged": -1}
+    while asyncio.get_running_loop().time() < deadline:
+        depth = await queue_metrics(rabbitmq_url, vhost, queue)
+        if depth == {"messages_ready": 0, "messages_unacknowledged": 0}:
+            return depth
+        await asyncio.sleep(0.2)
+    return depth
 
 
 async def test_sigterm_drains_inflight_payment_before_closing_pool(
@@ -128,33 +157,40 @@ async def test_sigterm_drains_inflight_payment_before_closing_pool(
     if SCHEMA_PATH.is_file():
         env["PAYMENT_EVENT_SCHEMA_PATH"] = str(SCHEMA_PATH)
 
-    process = subprocess.Popen(
-        [sys.executable, "-m", "app.worker"],
+    # Async subprocess: no blocking Popen in the event loop (ASYNC220),
+    # and the exit code / stdout are awaited rather than reaped in a
+    # worker thread.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "app.worker",
         cwd=str(BASE_DIR),
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
     )
     try:
+        # DB-observable state: PROCESSING means the worker claimed the
+        # row, which happens only while it holds the delivery
+        # unacknowledged. No broker statistics are read before SIGTERM,
+        # so their lag can no longer eat the 6s delay window
+        # (AUD-P1-07).
         await _wait_for_status(db, tx_id, "PROCESSING")
-        await _wait_for_unacked(amqp_url, vhost, "payment.process")
 
         process.send_signal(signal.SIGTERM)
 
-        # Still inside the 6s delay: the row must not be COMPLETED and
-        # the delivery must still be unacknowledged.
-        await asyncio.sleep(0.75)
-        assert await _scalar(
-            db, "SELECT status AS n FROM transactions WHERE id = %s", (tx_id,)
-        ) == "PROCESSING"
-        depth = await queue_metrics(amqp_url, vhost, "payment.process")
-        assert depth["messages_unacknowledged"] >= 1
-        assert depth["messages_ready"] == 0
+        # Still inside the 6s delay: poll the database — the row must
+        # not become COMPLETED while the drain has not finished.
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while asyncio.get_running_loop().time() < deadline:
+            assert await _scalar(
+                db, "SELECT status AS n FROM transactions WHERE id = %s", (tx_id,)
+            ) == "PROCESSING"
+            await asyncio.sleep(0.1)
 
-        returncode = await asyncio.to_thread(process.wait, 30)
+        returncode = await asyncio.wait_for(process.wait(), timeout=30)
         assert returncode == 0
-        logs = await asyncio.to_thread(process.stdout.read)
+        logs = (await process.stdout.read()).decode("utf-8", "replace")
 
         # The drain completed the commit and ACK, then closed the pool.
         assert "worker shutting down" in logs
@@ -185,9 +221,9 @@ async def test_sigterm_drains_inflight_payment_before_closing_pool(
         assert await _scalar(db, "SELECT count(*) AS n FROM v_ledger_orphans") == 0
         assert await _scalar(db, "SELECT count(*) AS n FROM v_stuck_transactions") == 0
 
-        depth = await queue_metrics(amqp_url, vhost, "payment.process")
+        depth = await _wait_for_final_queue_state(amqp_url, vhost, "payment.process")
         assert depth == {"messages_ready": 0, "messages_unacknowledged": 0}
     finally:
-        if process.poll() is None:
+        if process.returncode is None:
             process.kill()
-            process.wait(timeout=10)
+            await process.wait()

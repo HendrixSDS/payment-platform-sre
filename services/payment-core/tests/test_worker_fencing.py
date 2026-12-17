@@ -1,10 +1,15 @@
 """Fencing-token protection (DESIGN.md 4.3) through the real worker.
 
-Worker A claims the lease (token=1) and stalls; the lease expires and
-worker B claims it (token=2) and completes the ledger. When A wakes
-up, its heartbeat finds the lease gone (token mismatch), cancels A's
-processing and A acks the stale delivery without writing anything:
-exactly one DEBIT/CREDIT pair may exist afterwards.
+Mandatory regression B. Worker A claims the lease (token=1) and stalls;
+the lease expires and worker B claims it (token=2) and completes the
+ledger. When A wakes up, its heartbeat finds the lease gone (token
+mismatch), cancels A's processing and A acks the stale delivery without
+writing anything: exactly one DEBIT/CREDIT pair may exist afterwards.
+
+Both deliveries come from a real RabbitMQ queue in an isolated vhost
+(Phase 3, step 3.1): the fencing invariant itself lives in PostgreSQL,
+but the stale delivery must be ACKed on a real broker — an unacked
+zombie delivery would be redelivered and re-processed forever.
 """
 
 from __future__ import annotations
@@ -13,7 +18,8 @@ import asyncio
 import json
 from uuid import UUID
 
-from conftest import ALICE_ID, MERCHANT_ID, SEED_AMOUNT, FakeMessage, make_settings
+import aio_pika
+from conftest import ALICE_ID, MERCHANT_ID, SEED_AMOUNT, make_settings
 
 from app.common.db import Database
 from app.worker import _commit_ledger, handle_message
@@ -48,12 +54,24 @@ async def _wait_for_claim(db: Database) -> None:
     raise AssertionError("worker A did not claim the lease (token=1) in time")
 
 
-def _message() -> FakeMessage:
-    body = json.dumps({"transaction_id": str(_TX_ID), "v": 1}).encode()
-    return FakeMessage(body, message_id=str(_TX_ID))
+async def _wait_for_broker_drain(
+    rabbitmq_url: str, vhost: str, queue: str, timeout: float = 15
+) -> dict:
+    """Poll until both deliveries are ACKed (management stats lag)."""
+    from conftest import queue_metrics
+
+    deadline = asyncio.get_running_loop().time() + timeout
+    depth = {"messages_ready": -1, "messages_unacknowledged": -1}
+    while asyncio.get_running_loop().time() < deadline:
+        depth = await queue_metrics(rabbitmq_url, vhost, queue)
+        if depth == {"messages_ready": 0, "messages_unacknowledged": 0}:
+            return depth
+        await asyncio.sleep(0.2)
+    return depth
 
 
-async def test_zombie_worker_cannot_double_spend(db: Database, fake_channel):
+async def test_zombie_worker_cannot_double_spend(db: Database, isolated_vhost):
+    vhost, amqp_url, _mgmt = isolated_vhost
     await _insert_pending_tx(db)
 
     settings_a = make_settings(
@@ -68,28 +86,54 @@ async def test_zombie_worker_cannot_double_spend(db: Database, fake_channel):
         lease_seconds=30,
         chaos_delay_ms=0,
     )
-    message_a = _message()
-    message_b = _message()
 
-    task_a = asyncio.create_task(handle_message(db, settings_a, fake_channel, message_a))
-    await _wait_for_claim(db)
+    connection = await aio_pika.connect_robust(amqp_url)
+    try:
+        channel = await connection.channel()
+        # Two deliveries of the same transaction, plus a routable
+        # destination for every path the worker may take (retry).
+        queue = await channel.declare_queue("payment.process", durable=True)
+        await channel.declare_queue("payment.retry", durable=True)
+        body = json.dumps({"transaction_id": str(_TX_ID), "v": 1}).encode()
+        for _ in range(2):
+            await channel.default_exchange.publish(
+                aio_pika.Message(
+                    body=body,
+                    message_id=str(_TX_ID),
+                    content_type="application/json",
+                    delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                ),
+                routing_key=queue.name,
+            )
+        message_a = await asyncio.wait_for(queue.get(no_ack=False), timeout=5)
+        message_b = await asyncio.wait_for(queue.get(no_ack=False), timeout=5)
 
-    # A's lease expires while A is still stuck in its delay.
-    async with db.transaction(actor="test-setup") as conn:
-        await conn.execute(
-            "UPDATE transactions SET lease_expires_at = now() - interval '1 second' WHERE id = %s",
-            (_TX_ID,),
+        task_a = asyncio.create_task(handle_message(db, settings_a, channel, message_a))
+        await _wait_for_claim(db)
+
+        # A's lease expires while A is still stuck in its delay.
+        async with db.transaction(actor="test-setup") as conn:
+            await conn.execute(
+                "UPDATE transactions SET lease_expires_at = now() - interval '1 second' WHERE id = %s",
+                (_TX_ID,),
+            )
+
+        # B claims (token becomes 2) and completes the payment.
+        await asyncio.wait_for(
+            handle_message(db, settings_b, channel, message_b), timeout=15
         )
 
-    # B claims (token becomes 2) and completes the payment.
-    await asyncio.wait_for(handle_message(db, settings_b, fake_channel, message_b), timeout=15)
-    assert message_b.acked
+        # A finally wakes: heartbeat sees token/owner mismatch and cancels
+        # A's processing; A acks the stale delivery and writes nothing.
+        await asyncio.wait_for(task_a, timeout=15)
+    finally:
+        await connection.close()
 
-    # A finally wakes: heartbeat sees token/owner mismatch and cancels
-    # A's processing; A acks the stale delivery and writes nothing.
-    await asyncio.wait_for(task_a, timeout=15)
-    assert message_a.acked
-    assert not message_a.rejected and not message_a.nacked
+    # Both deliveries were ACKed on the real broker: nothing is left to
+    # redeliver. Management statistics are eventually consistent, so the
+    # final state is polled with a deadline instead of read once.
+    depth = await _wait_for_broker_drain(amqp_url, vhost, "payment.process")
+    assert depth == {"messages_ready": 0, "messages_unacknowledged": 0}
 
     async with db.transaction(actor="test-assert") as conn:
         cursor = await conn.execute(

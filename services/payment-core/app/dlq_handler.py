@@ -137,6 +137,109 @@ def _extract_transaction_id(
     return candidates[0] if candidates else None
 
 
+# ---------------------------------------------------------------------------
+# Evidence bounds (AUD-P2-04) and source attribution (AUD-P1-22)
+# ---------------------------------------------------------------------------
+
+# Header keys the investigation actually needs when the full header set
+# does not fit; our own `_`-prefixed markers are always kept.
+_HEADER_KEEP = frozenset(
+    {
+        "x-death",
+        "x-first-death-queue",
+        "x-first-death-reason",
+        "x-delivery-count",
+        "x-correlation-id",
+        "correlation_id",
+        "traceparent",
+        "tracestate",
+        "transaction_id",
+        "transaction-id",
+        "x-transaction-id",
+        "content_type",
+        "content-type",
+    }
+)
+
+# Headers are stored as jsonb and re-serialised by PostgreSQL, so keep a
+# margin below the hard 64 KiB CHECK (ck_dlm_headers_size).
+_HEADER_BUDGET = MAX_PAYLOAD_BYTES - 4096
+
+# Reasons that mean "this hop only delayed the message" (payment.retry
+# TTL). Such an entry did not route the message into the DLQ.
+_DELAY_HOP_REASONS = frozenset({"expired"})
+
+
+def _source_queue(headers: dict[str, Any]) -> str:
+    """Queue this dead letter actually came from (AUD-P1-22).
+
+    ``x-death`` records every queue the message died in. The hop that
+    routed the message into ``payment.dlx`` (and therefore into this
+    DLQ) is the newest non-``expired`` entry; a ``payment.retry``
+    ``expired`` entry only means the message was delayed. Falls back to
+    ``x-first-death-queue`` and finally to the historical default so
+    rows written before this fix stay comparable.
+    """
+    x_death = headers.get("x-death")
+    if isinstance(x_death, (list, tuple)):
+        entries = [e for e in x_death if isinstance(e, dict) and e.get("queue")]
+        for entry in reversed(entries):
+            if entry.get("reason") not in _DELAY_HOP_REASONS:
+                return str(entry["queue"])
+        if entries:
+            return str(entries[0]["queue"])
+    first = headers.get("x-first-death-queue")
+    if first:
+        return str(first)
+    return "payment.process"
+
+
+def _bound_payload(body: bytes) -> tuple[bytes, bool]:
+    """Cap the stored payload at ``MAX_PAYLOAD_BYTES`` (AUD-P2-04)."""
+    if len(body) <= MAX_PAYLOAD_BYTES:
+        return body, False
+    return body[:MAX_PAYLOAD_BYTES], True
+
+
+def _bound_headers(headers: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Cap the stored header document at ``_HEADER_BUDGET`` bytes.
+
+    Headers are broker-supplied and unbounded, so a hostile publisher
+    could attach a megabyte of them. Everything is kept when it fits;
+    otherwise only the investigation keep-list plus our own markers
+    survive, alongside a size marker recording what was dropped.
+    """
+    serializable = _jsonable(headers)
+    try:
+        size = len(json.dumps(serializable, ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError):  # pragma: no cover - _jsonable prevents this
+        return {"_headers_unserializable": True}, True
+    if size <= _HEADER_BUDGET:
+        return serializable, False
+
+    bounded: dict[str, Any] = {
+        "_headers_truncated": True,
+        "_headers_original_bytes": size,
+    }
+    for key, value in serializable.items():
+        if key in _HEADER_KEEP or str(key).startswith("_"):
+            bounded[key] = value
+    try:
+        still_too_big = (
+            len(json.dumps(bounded, ensure_ascii=False).encode("utf-8"))
+            > _HEADER_BUDGET
+        )
+    except (TypeError, ValueError):  # pragma: no cover
+        still_too_big = True
+    if still_too_big:
+        bounded = {
+            "_headers_truncated": True,
+            "_headers_original_bytes": size,
+            "_headers_dropped": True,
+        }
+    return bounded, True
+
+
 async def _load_transaction_row(db: Database, actor: str, tx_id: UUID) -> Any:
     async with db.transaction(actor=actor) as conn:
         cursor = await conn.execute(
@@ -225,37 +328,43 @@ async def _handle_message(
     # Persist raw bytes + park the transaction (if it exists) atomically.
     stored_tx_id = parsed_tx_id if tx_row is not None else None
     message_id = str(message.message_id) if message.message_id else None
+    raw_headers = _headers(message)
+    payload, payload_truncated = _bound_payload(message.body)
+    if payload_truncated:
+        # Keep the original size discoverable from the stored row.
+        raw_headers = dict(raw_headers)
+        raw_headers["_payload_truncated"] = True
+        raw_headers["_payload_original_bytes"] = len(message.body)
+    stored_headers, headers_truncated = _bound_headers(raw_headers)
+    source_queue = _source_queue(raw_headers)
     async with db.transaction(actor=actor) as conn:
         # Idempotent by ``message_id``: a crash between this INSERT and
         # the ACK makes the broker redeliver the same message, and a
         # second evidence row for the same dead letter is corruption of
-        # the investigation trail (there is no unique constraint on
-        # message_id). NULL message ids cannot be de-duplicated and are
-        # stored as-is. The NOT EXISTS check is atomic within this
-        # transaction; with a single DLQ consumer it is race-free (a
-        # partial unique index on message_id is the definitive fix if
-        # the handler is ever scaled out).
+        # the investigation trail. The NOT EXISTS predicate alone is not
+        # atomic against a concurrent consumer, so the database-side
+        # ``ON CONFLICT (message_id) DO NOTHING`` (uq_dlm_message_id) is
+        # the definitive guard when the handler is scaled out (AUD-P1-11).
+        # NULL message ids cannot be de-duplicated and are stored as-is.
+        # Payload and headers are capped at 64 KiB before storage so a
+        # poison message cannot bloat the table (AUD-P2-04).
         cursor = await conn.execute(
             """
             INSERT INTO dead_letter_messages
                 (message_id, transaction_id, source_queue, reason, delivery_count, payload, headers)
-            SELECT %s::text, %s::uuid, 'payment.process', %s::text, %s::int,
-                   %s::bytea, %s::jsonb
-            WHERE %s::text IS NULL
-               OR NOT EXISTS (
-                    SELECT 1 FROM dead_letter_messages WHERE message_id = %s::text
-               )
+            VALUES (%s::text, %s::uuid, %s::text, %s::text, %s::int,
+                    %s::bytea, %s::jsonb)
+            ON CONFLICT (message_id) DO NOTHING
             RETURNING id
             """,
             (
                 message_id,
                 stored_tx_id,
+                source_queue,
                 reason,
                 delivery_count,
-                Binary(message.body),
-                Jsonb(_jsonable(headers)),
-                message_id,
-                message_id,
+                Binary(payload),
+                Jsonb(stored_headers),
             ),
         )
         inserted = await cursor.fetchone() is not None
@@ -274,6 +383,15 @@ async def _handle_message(
             )
     if inserted:
         DLQ_MESSAGES_TOTAL.inc()
+    if payload_truncated or headers_truncated:
+        logger.info(
+            "dead letter evidence truncated tx=%s stored_payload_bytes=%s "
+            "original_payload_bytes=%s headers_truncated=%s",
+            stored_tx_id,
+            len(payload),
+            len(message.body),
+            headers_truncated,
+        )
     logger.warning(
         "dead letter %s message_id=%s tx=%s reason=%s delivery_count=%s",
         "stored" if inserted else "already stored",

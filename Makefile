@@ -52,11 +52,20 @@ logs:
 # use the postgres/rabbitmq service names. Postgres + RabbitMQ are
 # brought up first if they are not running yet. The suite itself
 # truncates/reseeds the business tables before every test (see
-# services/payment-core/tests/conftest.py).
+# services/payment-core/tests/conftest.py), so it runs against a
+# dedicated, recreated payment_test database — never against the live
+# `payment` database the stack uses (AUD-P1-02; the fixture refuses a
+# non-test DSN as well).
 test:
 	$(COMPOSE) up -d postgres rabbitmq --wait --wait-timeout 120
+	@echo "==> Recreating isolated test database payment_test (AUD-P1-02)"
+	@$(COMPOSE) exec -T postgres psql -X -v ON_ERROR_STOP=1 -U $(POSTGRES_USER) -d postgres \
+		-c "DROP DATABASE IF EXISTS payment_test;" \
+		-c "CREATE DATABASE payment_test;"
+	@$(COMPOSE) exec -T postgres psql -X -v ON_ERROR_STOP=1 -U $(POSTGRES_USER) -d payment_test \
+		-f /docker-entrypoint-initdb.d/001_init.sql
 	docker run --rm --name payment-platform-tests --network payment-platform_default \
-		-e DATABASE_URL=postgresql://payment:payment@postgres:5432/payment \
+		-e DATABASE_URL=postgresql://payment:payment@postgres:5432/payment_test \
 		-e RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/ \
 		-v "$(CURDIR)/services/payment-core:/source" -w /source \
 		python:3.12-slim \
@@ -93,7 +102,7 @@ smoke-test:
 	if [ $$status -ne 0 ]; then echo "smoke-test: FAIL - could not run smoke_test.sql (exit $$status)"; exit 1; fi; \
 	awk '/^__PSQL_EXIT__=/ { sub(/^__PSQL_EXIT__=/, ""); exitv=$$0 } \
 		/^__STDERR_BEGIN__/ { section="stderr"; next } \
-		section != "stderr" { if (/EXPECTED OK/) okmark++; if (/EXPECTED ERROR/) errmark++; next } \
+		section != "stderr" { if (/EXPECTED OK/) okmark++; if (/EXPECTED ERROR/) errmark++; if (/^REAPER INSERTED: 1$$/) c_reaper++; next } \
 		/ERROR:/ { total++ } \
 		/uq_ledger_tx_entry_type/ { c_uq++ } \
 		/table is append-only/ { c_append++ } \
@@ -104,11 +113,12 @@ smoke-test:
 		/marked COMPLETED without valid balanced ledger entries/ { c_noledger++ } \
 		/ck_accounts_non_negative/ { c_ck++ } \
 		END { \
-			printf "smoke-test: psql exit=%s, EXPECTED OK markers=%d, EXPECTED ERROR markers=%d\n", exitv, okmark, errmark; \
+			printf "smoke-test: psql exit=%s, EXPECTED OK markers=%d, EXPECTED ERROR markers=%d, reaper rows=%d\n", exitv, okmark, errmark, c_reaper; \
 			printf "smoke-test: errors total=%d (uq_ledger=%d append-only=%d illegal-transition=%d immutable=%d fk-currency=%d ledger-not-completed=%d completed-without-ledger=%d non-negative=%d)\n", \
 				total, c_uq, c_append, c_trans, c_immut, c_fk, c_notcompleted, c_noledger, c_ck; \
 			if (exitv != 0 || okmark < 11 || errmark < 8 || total != 10 || c_uq != 1 || c_append != 3 \
-				|| c_trans != 1 || c_immut != 1 || c_fk != 1 || c_notcompleted != 1 || c_noledger != 1 || c_ck != 1) exit 1 \
+				|| c_trans != 1 || c_immut != 1 || c_fk != 1 || c_notcompleted != 1 || c_noledger != 1 || c_ck != 1 \
+				|| c_reaper != 1) exit 1 \
 		}' $$tmp || \
 		{ echo "smoke-test: FAIL - unexpected ERROR(s) or missing EXPECTED ERROR(s), see counts above (database $(SMOKE_DB) kept for inspection)"; exit 1; }; \
 	echo "smoke-test: all EXPECTED OK steps passed without errors, all 10 EXPECTED ERROR steps failed with the right constraint"; \
