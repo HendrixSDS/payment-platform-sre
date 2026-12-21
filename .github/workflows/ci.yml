@@ -253,7 +253,7 @@ jobs:
         run: |
           pip install -r services/payment-core/requirements.txt -r services/payment-core/requirements-dev.txt
           ruff check --ignore I001 services/payment-core
-          pytest services/payment-core/tests -v
+          cd services/payment-core && python -m pytest tests -v
 
       # Step 3: build the production image, verify non-root UID 10001:10001,
       # and scan it for CRITICAL CVEs.
