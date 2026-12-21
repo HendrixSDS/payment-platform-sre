@@ -104,7 +104,7 @@ Dịch vụ sau khi lên:
 .
 ├── .dockerignore                       # loại .git/.env/tests/chaos-tests/docs khỏi build context
 ├── .gitleaksignore                     # baseline exact fingerprints cho false positive / lịch sử test
-├── .github/workflows/ci.yml            # CI DevSecOps: smoke/lint/pytest + UID check + Trivy, gitleaks, pip-audit
+├── .github/workflows/ci.yml            # CI DevSecOps: smoke/lint/pytest + UID check + Trivy, kustomize 5.8.3, gitleaks, pip-audit
 ├── docs/
 │   ├── DESIGN.md                       # Thiết kế nghiệp vụ & schema
 │   └── architecture-visualizer.html    # Sơ đồ luồng tương tác (standalone, mở bằng trình duyệt)
@@ -130,6 +130,9 @@ Dịch vụ sau khi lên:
 │       ├── dlq_handler.py              # payment.dlq -> dead_letter_messages + DEAD_LETTERED
 │       ├── reaper.py                   # 30s: re-emit payment.requested cho giao dịch kẹt (mục 5)
 │       └── reconciler.py               # 15s: UNKNOWN -> COMPLETED/FAILED/PENDING qua provider_attempts
+├── deploy/k8s/
+│   ├── base/                           # Kustomize base: Namespace (PSS restricted), ServiceAccount, ConfigMap (ENVIRONMENT=production), Service API, 6 Deployment hardened
+│   └── overlays/local/                 # Kustomize overlay local: tag payment-core:local, patch ENVIRONMENT=local, hướng dẫn chạy kind + tạo Secret ngoài Git
 ├── infra/local/
 │   ├── docker-compose.yml              # postgres + rabbitmq + 7 container payment-core (api:8000, sweeper, worker-1/2, dlq-handler, reaper, reconciler)
 │   └── rabbitmq/
@@ -184,13 +187,61 @@ make test         # pytest integration (idempotency/fencing/DB guards)
 make chaos        # 5 kịch bản chaos + bất biến sau mỗi kịch bản (xem chaos-tests/README.md)
 ```
 
+## Triển khai Kubernetes (Kustomize)
+
+Manifest Kubernetes nằm tại [`deploy/k8s/`](deploy/k8s/), tách thành **`base/`** (cấu hình chuẩn độc lập môi trường, mặc định `ENVIRONMENT=production` để khóa chaos flags) và **`overlays/local/`** (gắn tag `payment-core:local`, ghi đè `ENVIRONMENT=local`).
+
+```mermaid
+flowchart LR
+    Client(["Client / Port-forward"]) -->|"HTTP :8000"| SVC["Service: payment-core-api\nClusterIP :8000, :9090"]
+    SVC --> API["api (x1)\npython -m app.api\nReadiness /healthz · Liveness TCP"]
+
+    API -->|"Ghi tx + outbox\n(1 CTE atomic)"| PG[("PostgreSQL 16\nSổ cái · Outbox · Leases")]
+    SW["sweeper (x1)\npython -m app.sweeper"] -->|"Quét outbox 500ms"| PG
+    SW -->|"Publish event"| RMQ[("RabbitMQ 3.13\nprocess · retry · dlq")]
+
+    RMQ -->|"payment.process"| WK["worker (x2)\npython -m app.worker\nScale ngang (DB lease)"]
+    WK -->|"Giữ lease + ghi sổ cái"| PG
+
+    RMQ -->|"payment.dlq"| DLQ["dlq-handler (x1)\npython -m app.dlq_handler"]
+    DLQ -->|"Lưu bản tin lỗi"| PG
+
+    RP["reaper (x1)\npython -m app.reaper"] -->|"Thu hồi lease quá hạn (30s)"| PG
+    RC["reconciler (x1 · Recreate)\nENABLE_INVARIANT_COLLECTOR=true"] -->|"Đối soát + 3 Invariant Views (15s)"| PG
+
+    Prom(["Prometheus"]) -.->|"Scrape :9090 /metrics"| API & WK & SW & DLQ & RP & RC
+
+    classDef client fill:#f1f5f9,stroke:#64748b,stroke-width:1.5px,color:#1e293b
+    classDef entry fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef hotpath fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    classDef safety fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f
+    classDef audit fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef infra fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
+    classDef obs fill:#f8fafc,stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:5 3,color:#334155
+
+    class Client client
+    class SVC,API entry
+    class SW,WK hotpath
+    class DLQ,RP safety
+    class RC audit
+    class PG,RMQ infra
+    class Prom obs
+```
+
+Điểm chính về bảo mật & vận hành:
+- **Namespace `payment-platform`** bật `pod-security.kubernetes.io/enforce: restricted`; `kustomization.yaml` gán `namespace: payment-platform` cho toàn bộ 9 tài nguyên namespaced.
+- **Mọi Pod** chạy non-root `10001:10001`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true` (kèm `emptyDir` `64Mi` cho `/tmp`), `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false` và `enableServiceLinks: false`.
+- **Tách probe:** `api` dùng `readinessProbe` HTTP `/healthz` (chạm DB) để rút khỏi Service khi DB lỗi, còn `livenessProbe` chỉ kiểm tra `TCP :8000` (và `TCP :9090` cho 5 tiến trình nền) để tránh bão restart khi DB chập chờn.
+- **Duy nhất `reconciler`** bật `ENABLE_INVARIANT_COLLECTOR=true` với `replicas: 1` và `strategy: Recreate`.
+- **Secret `payment-core-secret`** (`DATABASE_URL`, `RABBITMQ_URL`) được tạo ngoài Git để tránh rò rỉ credential. Xem hướng dẫn render và chạy thử trên cụm `kind` tại [`deploy/k8s/overlays/local/README.md`](deploy/k8s/overlays/local/README.md).
+
 ## CI & Shift-Left Security
 
 Workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) chạy 3 job độc lập trên mỗi `push` / `pull_request`:
 
 | Job | Cổng kiểm tra | Hành vi |
 | --- | --- | --- |
-| `build-test` | Schema smoke test, RabbitMQ topology check, `ruff`, `pytest`, build `payment-core:ci`, kiểm tra non-root `10001:10001` (config + runtime), `trivy` | Fail nếu lỗi test/lint, sai UID/GID `10001:10001`, hoặc có CVE mức `CRITICAL` (báo cáo `HIGH` được upload làm artifact) |
+| `build-test` | Schema smoke test, RabbitMQ topology check, `ruff`, `pytest`, build `payment-core:ci`, kiểm tra non-root `10001:10001` (config + runtime), `trivy`, `kustomize 5.8.3` (+ SHA256) render `deploy/k8s/overlays/local` & kiểm tra `namespace: payment-platform` | Fail nếu lỗi test/lint, sai UID/GID `10001:10001`, có CVE mức `CRITICAL` (báo cáo `HIGH` được upload làm artifact), hoặc manifest K8s lỗi / thiếu namespace |
 | `secret-scan` | `gitleaks` (quét working tree `dir` và toàn bộ lịch sử `git`) | Fail nếu phát hiện secret mới ngoài baseline exact-fingerprint trong [`.gitleaksignore`](.gitleaksignore) |
 | `dependency-scan` | `pip-audit` trên cả `requirements.txt` (runtime) và `requirements-dev.txt` (dev/test) | Fail nếu phát hiện CVE trong dependency Python |
 
