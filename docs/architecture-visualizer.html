@@ -1,0 +1,1067 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Payment Core — Interactive Architecture Console</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root {
+      --background: #f8fafc;
+      --content: #f1f5f9;
+      --card: #ffffff;
+      --card-border: #e2e8f0;
+      --border: #cbd5e1;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --code-foreground: #0369a1;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --success: #16a34a;
+      --warning: #d97706;
+      --error: #dc2626;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #0b1120;
+        --content: #111827;
+        --card: #0f172a;
+        --card-border: #1e293b;
+        --border: #334155;
+        --foreground: #f1f5f9;
+        --muted-foreground: #94a3b8;
+        --code-foreground: #38bdf8;
+        --primary: #3b82f6;
+        --primary-foreground: #ffffff;
+        --success: #22c55e;
+        --warning: #f59e0b;
+        --error: #ef4444;
+      }
+    }
+    body {
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .blueprint-grid {
+      background-image: radial-gradient(
+        color-mix(in srgb, var(--border) 60%, transparent) 1px,
+        transparent 1px
+      );
+      background-size: 22px 22px;
+    }
+    @keyframes beamFlow {
+      to { stroke-dashoffset: -28; }
+    }
+    .edge-beam {
+      stroke-dasharray: 8 6;
+      animation: beamFlow 0.85s linear infinite;
+    }
+    .svg-node {
+      cursor: pointer;
+      transition: opacity 0.22s ease;
+    }
+    .svg-node:hover .node-frame {
+      stroke-width: 2.2;
+    }
+    .node-muted {
+      opacity: 0.26;
+    }
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-3 sm:p-5">
+  <div class="max-w-6xl mx-auto space-y-4">
+
+    <!-- Top Command Bar -->
+    <header class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-lg flex items-center justify-center bg-[var(--card)] border border-[var(--border)] shrink-0">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-base sm:text-lg font-bold tracking-tight">Payment Core Architecture</h1>
+            <span class="hidden sm:inline-flex px-2 py-0.5 text-xs font-mono rounded bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">
+              PG16 · RMQ 3.13
+            </span>
+          </div>
+          <p class="text-xs text-[var(--muted-foreground)]">
+            Sơ đồ luồng tương tác toàn màn hình · Bấm từng bước hoặc dùng phím ← / → / Space
+          </p>
+        </div>
+      </div>
+
+      <div class="inline-flex p-1 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-medium">
+        <button id="view-flow" class="px-3 py-1.5 rounded-lg transition cursor-pointer">Sơ đồ luồng</button>
+        <button id="view-glossary" class="px-3 py-1.5 rounded-lg transition cursor-pointer">Từ điển thuật ngữ</button>
+      </div>
+    </header>
+
+    <!-- ===================== VIEW 1: FULL-WIDTH HERO ARCHITECTURE FLOW ===================== -->
+    <main id="panel-flow" class="space-y-4">
+
+      <!-- Scenario Tabs -->
+      <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5" id="scenario-tabs"></div>
+
+      <!-- FULL-WIDTH HERO SCHEMATIC STAGE -->
+      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
+
+        <!-- Stage Header -->
+        <div class="px-4 sm:px-5 py-3 border-b border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span id="scenario-code" class="text-xs font-mono font-bold px-2 py-0.5 rounded bg-[var(--content)] border border-[var(--border)] text-[var(--primary)] shrink-0">01</span>
+            <h2 id="scenario-title" class="text-sm sm:text-base font-bold truncate"></h2>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--muted-foreground)] shrink-0">
+            <span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" style="background: var(--primary)"></span>Đang chạy</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" style="background: var(--success)"></span>Thành công</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" style="background: var(--warning)"></span>Chờ / Lỗi tạm</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" style="background: var(--error)"></span>Chặn / DLQ</span>
+          </div>
+        </div>
+
+        <!-- Big Spacious Blueprint SVG Canvas -->
+        <div class="blueprint-grid p-3 sm:p-5 overflow-x-auto">
+          <svg id="arch-svg" viewBox="0 0 1000 540" class="w-full min-w-[780px] h-auto select-none block" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arr-primary" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)" />
+              </marker>
+              <marker id="arr-success" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--success)" />
+              </marker>
+              <marker id="arr-warning" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--warning)" />
+              </marker>
+              <marker id="arr-error" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--error)" />
+              </marker>
+            </defs>
+
+            <!-- Tier 1: Main Pipeline (nodes centered y=104, top=68, bottom=140) -->
+            <text x="20" y="26" font-size="12" font-weight="700" fill="var(--muted-foreground)" letter-spacing="0.06em">01 / PIPELINE XỬ LÝ CHÍNH</text>
+
+            <!-- Tier 2: PostgreSQL Container (y=204 to y=342, nodes centered y=282, top=246, bottom=318) -->
+            <rect x="16" y="204" width="968" height="138" rx="16" fill="var(--content)" fill-opacity="0.72" stroke="var(--border)" stroke-width="1.2" />
+            <text x="34" y="229" font-size="12" font-weight="700" fill="var(--foreground)" letter-spacing="0.05em">02 / POSTGRESQL — NGUỒN SỰ THẬT DUY NHẤT (SOURCE OF TRUTH)</text>
+
+            <!-- Tier 3: Safety Nets (nodes centered y=476, top=440, bottom=512) -->
+            <text x="20" y="421" font-size="12" font-weight="700" fill="var(--muted-foreground)" letter-spacing="0.06em">03 / LƯỚI AN TOÀN &amp; CỨU HỘ SỰ CỐ</text>
+
+            <!-- Dynamic layers (nodes drawn below labels? No: edges -> nodes -> edge pills so labels NEVER hide behind nodes or overlap!) -->
+            <g id="edges-layer"></g>
+            <g id="nodes-layer"></g>
+            <g id="labels-layer"></g>
+          </svg>
+        </div>
+
+        <!-- Unified Playback & Timeline Dock -->
+        <div class="px-4 sm:px-5 py-3 border-t border-[var(--card-border)] bg-[var(--content)] flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-1.5">
+            <button id="btn-prev" title="Phím mũi tên trái" class="px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition cursor-pointer">
+              ← Trước
+            </button>
+            <button id="btn-play" title="Phím Space" class="px-4 py-1.5 text-xs font-semibold rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 transition cursor-pointer min-w-[100px]">
+              ▶ Tự chạy
+            </button>
+            <button id="btn-next" title="Phím mũi tên phải" class="px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition cursor-pointer">
+              Tiếp →
+            </button>
+          </div>
+
+          <div class="flex-1 min-w-[160px] flex items-center gap-2.5">
+            <div id="step-timeline" class="flex-1 flex items-center gap-1.5"></div>
+            <span id="step-counter" class="tabular text-xs font-mono font-semibold text-[var(--muted-foreground)] shrink-0">1 / 6</span>
+          </div>
+
+          <code id="step-file-chip" class="text-xs font-mono text-[var(--code-foreground)] truncate max-w-[260px]"></code>
+        </div>
+      </section>
+
+      <!-- BALANCED 2-COLUMN DETAILS BELOW THE FULL-WIDTH DIAGRAM -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+
+        <!-- Left (7 cols): Step Story + Clicked Node Inspector -->
+        <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 flex flex-col justify-between gap-4">
+          <div class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <span id="step-pill" class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border">
+                <span id="step-pill-dot" class="w-1.5 h-1.5 rounded-full"></span>
+                <span id="step-pill-text"></span>
+              </span>
+              <span class="text-xs font-mono text-[var(--muted-foreground)]">Bấm vào từng ô trên sơ đồ để tra cứu</span>
+            </div>
+
+            <h3 id="step-title" class="text-lg font-bold leading-snug"></h3>
+            <p id="step-desc" class="text-sm text-[var(--foreground)] leading-relaxed"></p>
+
+            <div id="why-box" class="pl-3.5 py-1.5 border-l-2 space-y-0.5">
+              <div class="text-xs font-semibold text-[var(--muted-foreground)]">Hiểu đơn giản (tại sao cần bước này?)</div>
+              <p id="step-why" class="text-xs sm:text-sm text-[var(--foreground)] leading-relaxed"></p>
+            </div>
+          </div>
+
+          <!-- Selected Node Mini Bar -->
+          <div class="pt-3.5 border-t border-[var(--card-border)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+            <div class="space-y-0.5">
+              <div class="flex items-center gap-2">
+                <span class="text-xs uppercase tracking-wider font-semibold text-[var(--muted-foreground)]">Đang chọn:</span>
+                <span id="inspector-title" class="text-sm font-bold"></span>
+                <code id="inspector-file" class="text-xs font-mono text-[var(--code-foreground)]"></code>
+              </div>
+              <p id="inspector-body" class="text-xs text-[var(--muted-foreground)] leading-relaxed"></p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right (5 cols): Live PostgreSQL Telemetry -->
+        <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <ellipse cx="12" cy="5" rx="9" ry="3"/>
+                <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>
+                <path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/>
+              </svg>
+              <span class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Tình hình lưu trong sổ gốc (DB)</span>
+            </div>
+            <span id="db-status" class="text-xs font-mono font-bold px-2.5 py-0.5 rounded border"></span>
+          </div>
+
+          <div class="flex-1 rounded-xl bg-[var(--content)] border border-[var(--card-border)] divide-y divide-[var(--card-border)] text-xs">
+            <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <span class="text-[var(--muted-foreground)]">Số thẻ quyền lực <code class="font-mono opacity-75">(token)</code></span>
+              <span id="db-token" class="font-mono font-bold text-[var(--foreground)]"></span>
+            </div>
+            <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <span class="text-[var(--muted-foreground)]">Ai đang giữ đơn?</span>
+              <span id="db-lease" class="font-mono font-semibold text-[var(--foreground)] truncate"></span>
+            </div>
+            <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <span class="text-[var(--muted-foreground)]">Phiếu nhắc gửi đi</span>
+              <span id="db-outbox" class="font-mono font-semibold text-[var(--foreground)] text-right"></span>
+            </div>
+            <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <span class="text-[var(--muted-foreground)]">Sổ ghi tiền ra/vào</span>
+              <span id="db-ledger" class="font-mono font-semibold text-[var(--foreground)] text-right"></span>
+            </div>
+            <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <span class="text-[var(--muted-foreground)]">Ví Alice / Shop B</span>
+              <span id="db-balance" class="font-mono font-bold text-[var(--foreground)] text-right"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- ===================== VIEW 2: VISUAL GLOSSARY ===================== -->
+    <section id="panel-glossary" class="hidden space-y-4">
+      <div class="text-xs sm:text-sm text-[var(--muted-foreground)] px-1">
+        Mỗi thẻ giải thích theo 3 ý: <strong class="text-[var(--foreground)]">Ví dụ đời thực</strong> → <strong class="text-[var(--foreground)]">Không có thì sao?</strong> → <strong class="text-[var(--foreground)]">Nằm ở đâu trong code</strong>.
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <article class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <div class="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--content)] border border-[var(--card-border)]">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+            </div>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">01 / Chống gửi trùng</span>
+          </div>
+          <h3 class="text-base font-bold">Idempotency-Key</h3>
+          <div class="space-y-2 text-xs leading-relaxed">
+            <p><strong class="text-[var(--foreground)]">Ví dụ đời thực:</strong> <span class="text-[var(--muted-foreground)]">Như số phiếu gọi món. Dù bạn gọi nhắc 5 lần "bàn 3 phở bò phiếu #101", bếp vẫn chỉ nấu đúng 1 tô.</span></p>
+            <p><strong class="text-[var(--foreground)]">Không có thì sao?</strong> <span class="text-[var(--muted-foreground)]">Mạng lag khách bấm thanh toán 2 lần → bị trừ tiền 2 lần.</span></p>
+          </div>
+          <div class="mt-auto pt-2.5 border-t border-[var(--card-border)] text-xs font-mono text-[var(--code-foreground)]">UNIQUE (client_id, idempotency_key)</div>
+        </article>
+
+        <article class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <div class="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--content)] border border-[var(--card-border)]">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+            </div>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">02 / Chống rơi đơn</span>
+          </div>
+          <h3 class="text-base font-bold">Transactional Outbox</h3>
+          <div class="space-y-2 text-xs leading-relaxed">
+            <p><strong class="text-[var(--foreground)]">Ví dụ đời thực:</strong> <span class="text-[var(--muted-foreground)]">Lễ tân ghi đơn và bỏ sẵn tờ nhắc vào hộp ngay trên bàn (cùng 1 sổ). Sau đó có người chuyên ra hộp lấy đi giao.</span></p>
+            <p><strong class="text-[var(--foreground)]">Không có thì sao?</strong> <span class="text-[var(--muted-foreground)]">Ghi DB xong nhưng RabbitMQ sập → đơn nằm chết dí trong DB, không ai xử lý.</span></p>
+          </div>
+          <div class="mt-auto pt-2.5 border-t border-[var(--card-border)] text-xs font-mono text-[var(--code-foreground)]">bảng outbox_events + sweeper.py</div>
+        </article>
+
+        <article class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <div class="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--content)] border border-[var(--card-border)]">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            </div>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">03 / Hạn giữ việc</span>
+          </div>
+          <h3 class="text-base font-bold">Lease &amp; Heartbeat</h3>
+          <div class="space-y-2 text-xs leading-relaxed">
+            <p><strong class="text-[var(--foreground)]">Ví dụ đời thực:</strong> <span class="text-[var(--muted-foreground)]">Mượn xe trong 30 phút (lease). Cứ 10 phút nhắn 1 tin "tôi vẫn đang chạy" (heartbeat) để được gia hạn tiếp.</span></p>
+            <p><strong class="text-[var(--foreground)]">Không có thì sao?</strong> <span class="text-[var(--muted-foreground)]">Worker đang làm bị sập nguồn → giao dịch bị khóa chết mãi mãi, không ai vào làm thay được.</span></p>
+          </div>
+          <div class="mt-auto pt-2.5 border-t border-[var(--card-border)] text-xs font-mono text-[var(--code-foreground)]">lease_expires_at &lt; now()</div>
+        </article>
+
+        <article class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <div class="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--content)] border border-[var(--card-border)]">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--error)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+            </div>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">04 / Chặn người cũ</span>
+          </div>
+          <h3 class="text-base font-bold">Fencing Token</h3>
+          <div class="space-y-2 text-xs leading-relaxed">
+            <p><strong class="text-[var(--foreground)]">Ví dụ đời thực:</strong> <span class="text-[var(--muted-foreground)]">Như thẻ từ phòng khách sạn đánh số 1, 2, 3... Lễ tân cấp thẻ #2 cho khách mới thì thẻ #1 của khách cũ tự động hết mở được cửa.</span></p>
+            <p><strong class="text-[var(--foreground)]">Không có thì sao?</strong> <span class="text-[var(--muted-foreground)]">Worker A bị treo rồi tỉnh dậy tưởng mình vẫn giữ việc, ghi đè lên kết quả của Worker B → trừ tiền 2 lần.</span></p>
+          </div>
+          <div class="mt-auto pt-2.5 border-t border-[var(--card-border)] text-xs font-mono text-[var(--code-foreground)]">WHERE fencing_token = %s</div>
+        </article>
+
+        <article class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <div class="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--content)] border border-[var(--card-border)]">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--success)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="m9 10 2 2 4-4"/></svg>
+            </div>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">05 / Sổ kế toán kép</span>
+          </div>
+          <h3 class="text-base font-bold">Double-entry Ledger</h3>
+          <div class="space-y-2 text-xs leading-relaxed">
+            <p><strong class="text-[var(--foreground)]">Ví dụ đời thực:</strong> <span class="text-[var(--muted-foreground)]">Ghi sổ bằng bút mực không được tẩy xóa. Mỗi lần chuyển 50k phải ghi đủ 2 dòng: Alice -50k (DEBIT) và Shop B +50k (CREDIT).</span></p>
+            <p><strong class="text-[var(--foreground)]">Không có thì sao?</strong> <span class="text-[var(--muted-foreground)]">Tiền lệch hoặc mất dấu vết không biết đi đâu về đâu để đối soát.</span></p>
+          </div>
+          <div class="mt-auto pt-2.5 border-t border-[var(--card-border)] text-xs font-mono text-[var(--code-foreground)]">ledger_entries + trigger kiểm tra</div>
+        </article>
+
+        <article class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <div class="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--content)] border border-[var(--card-border)]">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--error)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><line x1="12" y1="22" x2="12" y2="12"/></svg>
+            </div>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">06 / Cách ly lỗi</span>
+          </div>
+          <h3 class="text-base font-bold">DLQ &amp; Redrive</h3>
+          <div class="space-y-2 text-xs leading-relaxed">
+            <p><strong class="text-[var(--foreground)]">Ví dụ đời thực:</strong> <span class="text-[var(--muted-foreground)]">Hàng lỗi trên băng chuyền bị gạt vào hộp riêng (DLQ) cho kỹ sư xem. Sửa xong thì đặt lại vào đầu băng chuyền để chạy tiếp (Redrive).</span></p>
+            <p><strong class="text-[var(--foreground)]">Không có thì sao?</strong> <span class="text-[var(--muted-foreground)]">1 tin nhắn lỗi cứ chạy đi chạy lại vô tận, làm tắc nghẽn toàn bộ giao dịch tốt khác.</span></p>
+          </div>
+          <div class="mt-auto pt-2.5 border-t border-[var(--card-border)] text-xs font-mono text-[var(--code-foreground)]">payment.dlq + --redrive</div>
+        </article>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    // Generous, collision-free coordinates inside viewBox 1000 x 540
+    // Tier 1: y=104 (top=68, bottom=140), width=164, gap=37px
+    // Tier 2: y=282 (top=246, bottom=318) inside DB box y=204..342, width=204, gap=36px
+    // Tier 3: y=476 (top=440, bottom=512), width=204, gap=36px
+    const NODES = {
+      client:     { x: 98,  y: 104, w: 164, h: 72, title: "Client",         sub: "App khách hàng",  file: "HTTP caller",         desc: "Điện thoại hoặc web của khách bấm nút chuyển tiền và sau đó xem kết quả thành công hay thất bại.", icon: "phone" },
+      api:        { x: 299, y: 104, w: 164, h: 72, title: "Payment API",    sub: "Lễ tân nhận đơn", file: "app/api.py",          desc: "Giống lễ tân quán ăn: chỉ kiểm tra xem khách có gọi trùng không, ghi đơn vào sổ gốc rồi trả ngay tờ biên nhận 'Đã nhận, đang chờ xử lý'.", icon: "api" },
+      sweeper:    { x: 500, y: 104, w: 164, h: 72, title: "Sweeper",        sub: "Người giao phiếu",file: "app/sweeper.py",      desc: "Cứ nửa giây lại ra hộp thư trong sổ gốc nhặt các phiếu chưa gửi, đẩy lên băng chuyền RabbitMQ cho nhân viên vào làm.", icon: "send" },
+      mq:         { x: 701, y: 104, w: 164, h: 72, title: "RabbitMQ",       sub: "Băng chuyền",     file: "definitions.json",    desc: "Cái chuông báo / băng chuyền chia việc cho nhiều nhân viên cùng lúc. Trên phiếu chỉ ghi mỗi mã đơn nên rất nhẹ.", icon: "queue" },
+      worker:     { x: 902, y: 104, w: 164, h: 72, title: "Worker ×2",      sub: "Người xử lý tiền",file: "app/worker.py",       desc: "Nhân viên trực tiếp trừ tiền người gửi, cộng tiền người nhận và ghi vào sổ kế toán không thể tẩy xóa.", icon: "cpu" },
+
+      db_tx:      { x: 140, y: 282, w: 204, h: 72, title: "transactions",   sub: "Sổ theo dõi đơn", file: "001_init.sql",        desc: "Lưu mã đơn, đang ở bước nào (chờ, đang làm, xong, lỗi...) và ai đang giữ quyền xử lý đơn đó.", icon: "table" },
+      db_outbox:  { x: 380, y: 282, w: 204, h: 72, title: "outbox_events",  sub: "Hộp phiếu chờ",   file: "001_init.sql",        desc: "Hộp thư nằm ngay trong sổ gốc để nhớ 'cần báo cho nhân viên xử lý đơn này'. Phiếu cũ quá 7 ngày sẽ được tự dọn.", icon: "mail" },
+      db_ledger:  { x: 620, y: 282, w: 204, h: 72, title: "ledger_entries", sub: "Sổ bút mực",      file: "001_init.sql",        desc: "Sổ kế toán cấm sửa/xóa. Mỗi lần chuyển tiền xong phải ghi đủ 2 dòng: 1 dòng trừ người gửi, 1 dòng cộng người nhận.", icon: "book" },
+      db_other:   { x: 860, y: 282, w: 204, h: 72, title: "attempts / dlq", sub: "Hồ sơ sự cố",     file: "001_init.sql",        desc: "Ghi lại lịch sử gọi sang ngân hàng bên ngoài và lưu nguyên vẹn những đơn bị lỗi để kỹ sư kiểm tra.", icon: "shield" },
+
+      reaper:     { x: 140, y: 476, w: 204, h: 72, title: "Reaper",         sub: "Quản lý đi tuần", file: "app/reaper.py",       desc: "Cứ 30 giây đi kiểm tra một lượt: thấy đơn nào bị bỏ quên giữa chừng thì tạo phiếu mới để người khác làm tiếp. Đồng thời dọn phiếu cũ quá 7 ngày.", icon: "radar" },
+      reconciler: { x: 380, y: 476, w: 204, h: 72, title: "Reconciler",     sub: "Đối soát ngân hàng",file: "app/reconciler.py", desc: "Chuyên xử lý các đơn 'chưa rõ ngân hàng đã trừ tiền hay chưa' bằng cách kiểm tra lại bằng chứng chính thức trước khi chốt.", icon: "scale" },
+      retry:      { x: 620, y: 476, w: 204, h: 72, title: "payment.retry",  sub: "Phòng chờ 10s",   file: "definitions.json",    desc: "Nếu đơn đang gặp trục trặc nhỏ hoặc người khác đang làm dở, cho ngồi chờ 10 giây rồi mới đưa lại vào băng chuyền (tối đa 5 lần).", icon: "clock" },
+      dlq:        { x: 860, y: 476, w: 204, h: 72, title: "DLQ Handler",    sub: "Hộp cách ly lỗi", file: "app/dlq_handler.py",  desc: "Cất riêng các đơn bị hỏng nặng để không làm kẹt hàng. Khi kỹ sư sửa xong lỗi, chỉ cần 1 lệnh để cho đơn chạy lại.", icon: "box" }
+    };
+
+    const ICONS = {
+      phone:  `<rect x="6" y="2" width="12" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>`,
+      api:    `<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>`,
+      send:   `<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>`,
+      queue:  `<rect x="3" y="4" width="18" height="4" rx="1"/><rect x="3" y="10" width="18" height="4" rx="1"/><rect x="3" y="16" width="18" height="4" rx="1"/>`,
+      cpu:    `<rect x="6" y="6" width="12" height="12" rx="2"/><line x1="9" y1="2" x2="9" y2="6"/><line x1="15" y1="2" x2="15" y2="6"/><line x1="9" y1="18" x2="9" y2="22"/><line x1="15" y1="18" x2="15" y2="22"/>`,
+      table:  `<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/>`,
+      mail:   `<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>`,
+      book:   `<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>`,
+      shield: `<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>`,
+      radar:  `<circle cx="12" cy="12" r="9"/><path d="M12 12l5-5"/><circle cx="12" cy="12" r="2"/>`,
+      scale:  `<path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="M7 21h10"/><path d="M12 3v18"/>`,
+      clock:  `<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/>`,
+      box:    `<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><line x1="12" y1="22" x2="12" y2="12"/>`
+    };
+
+    const TONE = {
+      primary: "var(--primary)",
+      success: "var(--success)",
+      warning: "var(--warning)",
+      error:   "var(--error)"
+    };
+
+    const SCENARIOS = [
+      {
+        code: "01", label: "Luồng chuẩn",
+        title: "Chuyển 50.000đ suôn sẻ từ Alice sang Shop B",
+        steps: [
+          {
+            pill: "BẮT ĐẦU", tone: "primary",
+            title: "Khách bấm nút chuyển 50.000đ trên app",
+            desc: "App của Alice gửi yêu cầu chuyển 50.000đ cho Shop B tới lễ tân (API). Kèm theo đó là một 'mã phiếu riêng' để hệ thống nhận diện đơn này.",
+            why: "Giống như khi bạn đặt đồ ăn có mã đơn riêng: sau này lỡ mạng yếu bấm lại thì quán vẫn biết đó là cùng một đơn.",
+            file: "app/api.py",
+            activeNodes: ["client", "api"],
+            edges: [{ from: "client", to: "api", tone: "primary", label: "Gửi lệnh" }],
+            db: { status: "Chưa có đơn", token: "0", lease: "Chưa ai", outbox: "0 phiếu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "GHI ĐƠN", tone: "primary",
+            title: "Lễ tân ghi vào sổ gốc & bỏ phiếu nhắc vào hộp",
+            desc: "API làm cùng lúc 2 việc: ghi đơn mới (đang chờ) và bỏ sẵn 1 tờ phiếu nhắc vào hộp thư chờ. Xong xuôi là báo ngay cho Alice 'Đã tiếp nhận, chờ xíu nhé!'.",
+            why: "Nếu bắt Alice đứng chờ chuyển tiền xong mới báo thì rất lâu. Ghi chung vào 1 cuốn sổ gốc đảm bảo không bao giờ bị ghi đơn mà quên bỏ phiếu nhắc.",
+            file: "app/api.py",
+            activeNodes: ["api", "db_tx", "db_outbox"],
+            edges: [
+              { from: "api", to: "db_tx", tone: "primary", label: "Ghi đơn" },
+              { from: "api", to: "db_outbox", tone: "primary", label: "Bỏ phiếu" }
+            ],
+            db: { status: "ĐANG CHỜ", token: "0", lease: "Chưa ai", outbox: "1 phiếu chưa gửi", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "CHUYỂN PHIẾU", tone: "primary",
+            title: "Người giao phiếu đưa việc lên băng chuyền",
+            desc: "Mỗi nửa giây, Sweeper ra hộp thư lấy các phiếu chưa gửi (gửi cùng lúc tối đa 10 phiếu cho nhanh) rồi đặt lên băng chuyền RabbitMQ. Khi băng chuyền báo 'nhận chắc rồi' mới gạch dấu là đã gửi.",
+            why: "Trên phiếu chỉ ghi mỗi mã số đơn (không ghi số tiền) nên rất nhẹ và an toàn — nhân viên luôn nhìn vào sổ gốc để đọc đúng số tiền.",
+            file: "app/sweeper.py",
+            activeNodes: ["db_outbox", "sweeper", "mq"],
+            edges: [
+              { from: "db_outbox", to: "sweeper", tone: "primary", label: "Nhặt phiếu" },
+              { from: "sweeper", to: "mq", tone: "primary", label: "Đưa lên" }
+            ],
+            db: { status: "ĐANG CHỜ", token: "0", lease: "Chưa ai", outbox: "1 phiếu đã gửi", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "NHẬN VIỆC", tone: "primary",
+            title: "Nhân viên nhận đơn & xin quyền xử lý 30 giây",
+            desc: "Một nhân viên (Worker) nhặt phiếu từ băng chuyền, kiểm tra phiếu không bị rách/sai mẫu, rồi ký tên nhận làm đơn này trong 30 giây kèm thẻ quyền lực số 1. Cứ 10 giây nhân viên lại báo 'tôi vẫn đang làm'.",
+            why: "Để 2 nhân viên khác nhau không bao giờ cùng lao vào trừ tiền của một đơn.",
+            file: "app/worker.py",
+            activeNodes: ["mq", "worker", "db_tx"],
+            edges: [
+              { from: "mq", to: "worker", tone: "primary", label: "Giao việc" },
+              { from: "worker", to: "db_tx", tone: "primary", label: "Nhận thẻ #1" }
+            ],
+            db: { status: "ĐANG XỬ LÝ", token: "#1", lease: "worker-1", outbox: "1 phiếu đã gửi", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "CHUYỂN TIỀN", tone: "success",
+            title: "Trừ ví Alice, cộng ví Shop B & ghi sổ bút mực",
+            desc: "Worker trừ 50.000đ của Alice, cộng 50.000đ cho Shop B, ghi đủ 2 dòng vào sổ kế toán (Alice -50k, Shop B +50k), rồi đánh dấu đơn là 'HOÀN TẤT'. Tất cả xảy ra cùng lúc: xong cả hoặc hủy cả.",
+            why: "Sổ gốc tự kiểm tra chặt: nếu thiếu 1 trong 2 dòng ghi tiền hoặc tiền bị lệch dù chỉ 1 đồng thì hệ thống tự hủy bỏ toàn bộ thao tác.",
+            file: "app/worker.py",
+            activeNodes: ["worker", "db_tx", "db_ledger", "db_outbox"],
+            edges: [
+              { from: "worker", to: "db_ledger", tone: "success", label: "Ghi 2 dòng" },
+              { from: "worker", to: "db_tx", tone: "success", label: "Hoàn tất" }
+            ],
+            db: { status: "HOÀN TẤT", token: "#1", lease: "Đã trả", outbox: "2 phiếu (đã xong)", ledger: "2 dòng cân bằng", balance: "9.950k / 50k" }
+          },
+          {
+            pill: "XÁC NHẬN", tone: "success",
+            title: "Báo băng chuyền 'xong rồi!' để bỏ phiếu ra",
+            desc: "Chỉ sau khi sổ gốc đã lưu chắc chắn xong xuôi, nhân viên mới báo cho RabbitMQ gỡ tờ phiếu khỏi băng chuyền.",
+            why: "Nếu nhân viên bị mất điện ngay trước khi báo xong, phiếu sẽ được giao lại; nhân viên mới nhìn sổ gốc thấy đơn đã 'HOÀN TẤT' rồi thì chỉ việc bỏ qua, không trừ tiền lần 2.",
+            file: "app/worker.py",
+            activeNodes: ["worker", "mq"],
+            edges: [{ from: "worker", to: "mq", tone: "success", label: "Xong!" }],
+            db: { status: "HOÀN TẤT", token: "#1", lease: "Đã trả", outbox: "2 phiếu đã gửi", ledger: "2 dòng cân bằng", balance: "9.950k / 50k" }
+          }
+        ]
+      },
+      {
+        code: "02", label: "Bấm trùng",
+        title: "Mạng lag nên khách bấm Thanh toán 2 lần liên tiếp",
+        steps: [
+          {
+            pill: "LẦN 1", tone: "primary",
+            title: "Lần bấm 1 đã lưu đơn nhưng mất tin báo về máy",
+            desc: "Hệ thống đã nhận đơn với mã phiếu K và lưu vào sổ gốc ngon lành. Nhưng đúng lúc gửi thông báo 'đã nhận' về điện thoại thì rớt mạng.",
+            why: "Khách nhìn màn hình quay mãi tưởng chưa gửi được nên bấm lại lần nữa.",
+            file: "app/api.py",
+            activeNodes: ["client", "api", "db_tx", "db_outbox"],
+            edges: [
+              { from: "client", to: "api", tone: "primary", label: "Phiếu K" },
+              { from: "api", to: "db_tx", tone: "primary", label: "Lưu đơn" }
+            ],
+            db: { status: "ĐANG CHỜ", token: "0", lease: "Chưa ai", outbox: "1 phiếu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "PHÁT HIỆN", tone: "warning",
+            title: "Lần bấm 2 trùng đúng mã phiếu K → không tạo đơn mới",
+            desc: "Sổ gốc thấy mã phiếu K đã tồn tại rồi nên tự động từ chối ghi thêm đơn thứ 2 và cũng KHÔNG bỏ thêm phiếu nhắc nào vào hộp.",
+            why: "Kể cả khách sốt ruột bấm 20 lần trong 1 giây, hệ thống vẫn chỉ tạo đúng 1 đơn duy nhất.",
+            file: "001_init.sql",
+            activeNodes: ["client", "api", "db_tx"],
+            edges: [
+              { from: "client", to: "api", tone: "warning", label: "Gửi lại K" },
+              { from: "api", to: "db_tx", tone: "warning", label: "Bị trùng!" }
+            ],
+            db: { status: "ĐANG CHỜ", token: "0", lease: "Chưa ai", outbox: "Vẫn 1 phiếu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "TRẢ KẾT QUẢ", tone: "success",
+            title: "Kiểm tra nội dung đơn cũ rồi trả lời an toàn",
+            desc: "Nếu nội dung giống hệt lần 1 (cùng số tiền, cùng người nhận) → trả lại đúng biên nhận của đơn cũ. Nếu dùng lại mã K mà cố tình đổi số tiền → báo lỗi ngay.",
+            why: "Khách yên tâm thấy đúng đơn của mình, và tiền tuyệt đối không bị trừ lặp.",
+            file: "app/api.py",
+            activeNodes: ["db_tx", "api", "client"],
+            edges: [{ from: "api", to: "client", tone: "success", label: "Trả đơn cũ" }],
+            db: { status: "Giữ nguyên", token: "0 hoặc #1", lease: "Không đổi", outbox: "Không tạo thêm", ledger: "Tối đa 2 dòng", balance: "Không trừ lặp" }
+          }
+        ]
+      },
+      {
+        code: "03", label: "Nhân viên treo",
+        title: "Nhân viên A đang làm thì bị đứng máy, người B vào làm thay",
+        steps: [
+          {
+            pill: "ĐỨNG MÁY", tone: "warning",
+            title: "Nhân viên A cầm thẻ #1 nhưng bị treo quá 30 giây",
+            desc: "A vừa nhận đơn (thẻ quyền lực #1) thì máy bị đơ / mất điện nên không gửi tin 'tôi vẫn đang làm' được nữa. Hạn giữ đơn 30 giây trôi qua.",
+            why: "Hệ thống luôn nhìn đồng hồ trung tâm ở sổ gốc để tính giờ, không tin đồng hồ máy từng nhân viên.",
+            file: "app/worker.py",
+            activeNodes: ["worker", "db_tx"],
+            edges: [{ from: "worker", to: "db_tx", tone: "warning", label: "Thẻ #1 (đơ)" }],
+            db: { status: "ĐANG XỬ LÝ", token: "#1", lease: "worker-1 (hết hạn)", outbox: "1 phiếu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "CỨU ĐƠN", tone: "warning",
+            title: "Quản lý đi tuần phát hiện đơn bị bỏ quên",
+            desc: "Reaper đi tuần thấy đơn của A đã quá hạn hơn 10 giây mà chưa xong, liền tự bỏ một tờ phiếu nhắc mới vào hộp để gọi người khác vào giúp.",
+            why: "Dù băng chuyền có lỡ làm rơi mất phiếu cũ thì đơn hàng vẫn không bao giờ bị bỏ quên.",
+            file: "app/reaper.py",
+            activeNodes: ["reaper", "db_tx", "db_outbox"],
+            edges: [
+              { from: "reaper", to: "db_tx", tone: "warning", label: "Phát hiện" },
+              { from: "reaper", to: "db_outbox", tone: "warning", label: "Tạo phiếu" }
+            ],
+            db: { status: "ĐANG XỬ LÝ", token: "#1", lease: "Hết hạn", outbox: "+1 phiếu cứu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "LÀM THAY", tone: "success",
+            title: "Nhân viên B nhận thẻ mới #2 & chuyển tiền xong",
+            desc: "B lấy được đơn vì hạn cũ của A đã hết. Sổ gốc cấp cho B thẻ quyền lực mới #2. B trừ tiền, ghi sổ và đánh dấu 'HOÀN TẤT'.",
+            why: "Giống khách sạn cấp thẻ phòng mới số #2 — từ giây phút này, thẻ số #1 của A lập tức vô tác dụng.",
+            file: "app/worker.py",
+            activeNodes: ["mq", "worker", "db_tx", "db_ledger"],
+            edges: [
+              { from: "mq", to: "worker", tone: "primary", label: "Giao cho B" },
+              { from: "worker", to: "db_ledger", tone: "success", label: "Thẻ #2 OK" }
+            ],
+            db: { status: "HOÀN TẤT", token: "#2", lease: "Đã trả", outbox: "3 phiếu", ledger: "2 dòng (do B)", balance: "9.950k / 50k" }
+          },
+          {
+            pill: "CHẶN A", tone: "error",
+            title: "Nhân viên A tỉnh dậy nhưng bị sổ gốc từ chối thẳng",
+            desc: "A tưởng mình vẫn đang làm, định ghi tiền bằng thẻ cũ #1 → Sổ gốc thấy thẻ hiện tại là #2 nên chặn đứng ngay và bỏ qua thao tác của A.",
+            why: "Có tới 3 lớp bảo vệ (thẻ số cũ bị chặn → đơn đã xong không cho làm lại → sổ bút mực cấm ghi trùng 2 lần) nên tiền luôn an toàn tuyệt đối.",
+            file: "app/worker.py",
+            activeNodes: ["worker", "db_tx"],
+            edges: [{ from: "worker", to: "db_tx", tone: "error", label: "Thẻ #1 BỊ CHẶN" }],
+            db: { status: "HOÀN TẤT", token: "#2 (giữ nguyên)", lease: "Đã trả", outbox: "3 phiếu", ledger: "Vẫn đúng 2 dòng", balance: "9.950k / 50k" }
+          }
+        ]
+      },
+      {
+        code: "04", label: "Ngân hàng im lặng",
+        title: "Gọi sang ngân hàng bị đứt mạng, chưa biết đã trừ tiền chưa",
+        steps: [
+          {
+            pill: "CHƯA RÕ", tone: "warning",
+            title: "Kiểm tra ví trước → gọi ngân hàng mất tín hiệu",
+            desc: "Trước khi gọi ra ngoài, nhân viên kiểm tra ví Alice đủ tiền đã (thiếu là hủy luôn khỏi gọi). Đủ rồi mới gọi; nhưng đợi mãi ngân hàng không trả lời → tạm ghi đơn là 'CHƯA RÕ'.",
+            why: "Tuyệt đối KHÔNG được vội kết luận 'lỗi rồi' vì có thể ngân hàng đã trừ tiền Alice xong rồi, chỉ là tin báo về bị rớt mạng thôi.",
+            file: "app/worker.py",
+            activeNodes: ["worker", "db_other", "db_tx"],
+            edges: [
+              { from: "worker", to: "db_other", tone: "warning", label: "Mất tín hiệu" },
+              { from: "worker", to: "db_tx", tone: "warning", label: "Ghi CHƯA RÕ" }
+            ],
+            db: { status: "CHƯA RÕ", token: "#1", lease: "Đã trả", outbox: "1 phiếu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "ĐI HỎI LẠI", tone: "primary",
+            title: "Bộ phận đối soát định kỳ kiểm tra lại các đơn 'CHƯA RÕ'",
+            desc: "Cứ 15 giây, Reconciler đi kiểm tra lại các đơn chưa rõ kết quả dựa trên biên bản gọi ngân hàng khớp đúng thẻ quyền lực hiện tại.",
+            why: "Chỉ tin biên bản mới nhất của người đang giữ quyền, không nghe báo cáo cũ của nhân viên đã bị treo.",
+            file: "app/reconciler.py",
+            activeNodes: ["reconciler", "db_tx", "db_other"],
+            edges: [
+              { from: "reconciler", to: "db_tx", tone: "primary", label: "Quét đơn" },
+              { from: "reconciler", to: "db_other", tone: "primary", label: "Xem biên bản" }
+            ],
+            db: { status: "CHƯA RÕ", token: "#1", lease: "Đã trả", outbox: "1 phiếu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "CHỐT ĐƠN", tone: "success",
+            title: "Có câu trả lời chắc chắn từ ngân hàng mới chốt sổ",
+            desc: "Ngân hàng báo 'ĐÃ TRỪ' → ghi sổ & HOÀN TẤT (nếu ví nội bộ hết tiền thì giữ CHƯA RÕ cho người xử lý). Báo 'TỪ CHỐI' → THẤT BẠI. Nếu vẫn mờ mịt thì tiếp tục giữ CHƯA RÕ, không bao giờ tự đoán bừa.",
+            why: "Chậm một chút nhưng chắc chắn 100%, không bao giờ làm sai tiền của khách.",
+            file: "app/reconciler.py",
+            activeNodes: ["reconciler", "db_tx", "db_ledger"],
+            edges: [
+              { from: "reconciler", to: "db_ledger", tone: "success", label: "Nếu thành công" },
+              { from: "reconciler", to: "db_tx", tone: "success", label: "Chốt kết quả" }
+            ],
+            db: { status: "XONG / HỦY", token: "#1", lease: "Đã trả", outbox: "2 phiếu", ledger: "2 hoặc 0 dòng", balance: "Luôn khớp 100%" }
+          }
+        ]
+      },
+      {
+        code: "05", label: "Đơn lỗi & Cách ly",
+        title: "Đơn trục trặc thì chờ thử lại, hỏng nặng thì cất riêng để sửa",
+        steps: [
+          {
+            pill: "CHỜ 10 GIÂY", tone: "warning",
+            title: "Trục trặc nhỏ → ngồi chờ 10 giây rồi làm lại",
+            desc: "Nếu đơn bị vướng tạm (ví dụ người khác đang làm dở hoặc DB bận chút xíu), phiếu được đưa vào phòng chờ 10 giây rồi tự quay lại băng chuyền (tối đa 5 lần).",
+            why: "Đợi một nhịp cho hệ thống hết bận thay vì cứ lao vào thử liên tục làm nghẽn thêm.",
+            file: "app/worker.py",
+            activeNodes: ["worker", "retry", "mq"],
+            edges: [
+              { from: "worker", to: "retry", tone: "warning", label: "Cho chờ" },
+              { from: "retry", to: "mq", tone: "warning", label: "Sau 10 giây" }
+            ],
+            db: { status: "ĐANG XỬ LÝ", token: "#1", lease: "Đang bận", outbox: "1 phiếu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "CÁCH LY", tone: "error",
+            title: "Hỏng nặng hoặc làm sập máy 3 lần → gạt ra hộp riêng",
+            desc: "Phiếu bị sai định dạng, quá nặng, thử 5 lần vẫn lỗi hoặc làm sập nhân viên 3 lần → băng chuyền tự gạt sang hộp cách ly (DLQ).",
+            why: "Tránh 1 đơn bị lỗi cứ chạy lòng vòng mãi làm kẹt toàn bộ những đơn bình thường khác.",
+            file: "definitions.json",
+            activeNodes: ["mq", "dlq"],
+            edges: [{ from: "mq", to: "dlq", tone: "error", label: "Gạt sang DLQ" }],
+            db: { status: "Chờ cách ly", token: "#1", lease: "Hết hạn", outbox: "1 phiếu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "LƯU HIỆN TRƯỜNG", tone: "error",
+            title: "Lưu nguyên vẹn đơn lỗi để kỹ sư điều tra",
+            desc: "DLQ Handler kiểm tra không còn ai đang làm đơn đó nữa, rồi cất nguyên gốc thông tin lỗi vào bảng riêng và gắn mác 'ĐÃ CÁCH LY'.",
+            why: "Không bao giờ vứt bỏ đơn lỗi — luôn giữ đủ bằng chứng để tìm nguyên nhân.",
+            file: "app/dlq_handler.py",
+            activeNodes: ["dlq", "db_other", "db_tx"],
+            edges: [
+              { from: "dlq", to: "db_other", tone: "error", label: "Lưu bằng chứng" },
+              { from: "dlq", to: "db_tx", tone: "error", label: "Gắn cách ly" }
+            ],
+            db: { status: "ĐÃ CÁCH LY", token: "#2", lease: "Đã trả", outbox: "1 phiếu", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "CHẠY LẠI", tone: "success",
+            title: "Sửa xong lỗi → chạy 1 lệnh cho đơn quay lại xử lý",
+            desc: "Kỹ sư sửa xong lỗi chỉ cần chạy lệnh --redrive. Hệ thống tự chuyển đơn về 'ĐANG CHỜ' và bỏ lại 1 phiếu nhắc mới vào hộp để nhân viên làm tiếp.",
+            why: "Khôi phục an toàn theo đúng luồng chuẩn, không cần sửa tay nguy hiểm trong sổ gốc.",
+            file: "app/dlq_handler.py",
+            activeNodes: ["dlq", "db_tx", "db_outbox"],
+            edges: [
+              { from: "dlq", to: "db_tx", tone: "success", label: "Về ĐANG CHỜ" },
+              { from: "dlq", to: "db_outbox", tone: "success", label: "Tạo phiếu mới" }
+            ],
+            db: { status: "ĐANG CHỜ", token: "#2", lease: "Chưa ai", outbox: "+1 phiếu chạy lại", ledger: "0 dòng", balance: "Chờ xử lý lại" }
+          }
+        ]
+      },
+      {
+        code: "06", label: "Không đủ tiền",
+        title: "Ví hết tiền hoặc ví người nhận bị khóa → hủy an toàn",
+        steps: [
+          {
+            pill: "THIẾU TIỀN", tone: "error",
+            title: "Ví Alice không đủ tiền → từ chối ngay, không ghi sổ",
+            desc: "Khi nhân viên kiểm tra thấy số dư nhỏ hơn số tiền muốn chuyển (hoặc ví Alice đang bị khóa), đơn lập tức bị đánh dấu 'THẤT BẠI (Không đủ tiền)'.",
+            why: "Không đồng nào bị trừ và không ghi dòng nào vào sổ kế toán.",
+            file: "app/worker.py",
+            activeNodes: ["worker", "db_tx"],
+            edges: [{ from: "worker", to: "db_tx", tone: "error", label: "Không đủ tiền" }],
+            db: { status: "THẤT BẠI", token: "#1", lease: "Đã trả", outbox: "1 phiếu", ledger: "0 dòng", balance: "Không đổi" }
+          },
+          {
+            pill: "VÍ ĐÍCH KHÓA", tone: "error",
+            title: "Ví Shop B đang bị khóa → trả tiền lại ngay cho Alice",
+            desc: "Nếu lỡ trừ Alice xong mới thấy ví Shop B bị đóng băng, hệ thống tự động hủy bỏ lệnh trừ tiền đó (như chưa từng xảy ra), rồi đánh dấu đơn 'THẤT BẠI'.",
+            why: "Không bao giờ có chuyện người gửi bị mất tiền mà người nhận không nhận được.",
+            file: "app/worker.py",
+            activeNodes: ["worker", "db_tx", "mq"],
+            edges: [
+              { from: "worker", to: "db_tx", tone: "error", label: "Hoàn lại + Hủy" },
+              { from: "worker", to: "mq", tone: "success", label: "Xong!" }
+            ],
+            db: { status: "THẤT BẠI", token: "#1", lease: "Đã trả", outbox: "1 phiếu", ledger: "0 dòng", balance: "Không đổi" }
+          }
+        ]
+      },
+      {
+        code: "07", label: "Mất băng chuyền",
+        title: "RabbitMQ sập hoàn toàn nhưng không mất đơn nào",
+        steps: [
+          {
+            pill: "SẬP BĂNG CHUYỀN", tone: "warning",
+            title: "RabbitMQ tắt nhưng khách vẫn gửi đơn bình thường",
+            desc: "Vì lễ tân chỉ ghi vào sổ gốc (không phụ thuộc băng chuyền), Alice vẫn nhận được biên nhận 'Đã tiếp nhận'. Mọi phiếu nhắc nằm yên chờ sẵn trong hộp thư.",
+            why: "Một bộ phận phía sau gặp sự cố không làm ứng dụng của khách bị đứng hình.",
+            file: "app/api.py",
+            activeNodes: ["client", "api", "db_outbox"],
+            edges: [
+              { from: "client", to: "api", tone: "primary", label: "Vẫn nhận đơn" },
+              { from: "api", to: "db_outbox", tone: "warning", label: "Cất chờ" }
+            ],
+            db: { status: "ĐANG CHỜ", token: "0", lease: "Chưa ai", outbox: "Đang nằm chờ", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "GIÃN CÁCH", tone: "warning",
+            title: "Người giao phiếu thử lại thưa dần để khỏi quá tải",
+            desc: "Thấy băng chuyền chưa sống lại, Sweeper tự động giãn thời gian chờ mỗi lần thử (2 giây → 4s → 8s... tối đa 60 giây một lần).",
+            why: "Giống như gọi điện không thấy ai bắt máy thì đợi vài phút gọi lại, không bấm liên tục làm nghẽn máy.",
+            file: "app/sweeper.py",
+            activeNodes: ["sweeper", "db_outbox"],
+            edges: [{ from: "sweeper", to: "db_outbox", tone: "warning", label: "Thử lại thưa dần" }],
+            db: { status: "ĐANG CHỜ", token: "0", lease: "Chưa ai", outbox: "Chờ gửi lại", ledger: "0 dòng", balance: "10.000k / 0đ" }
+          },
+          {
+            pill: "HỒI PHỤC", tone: "success",
+            title: "Băng chuyền sống lại → tự động xử lý hết tồn đọng",
+            desc: "Ngay khi RabbitMQ bật lại, Sweeper tự nhặt toàn bộ các phiếu nằm chờ đẩy lên băng chuyền và nhân viên hoàn tất 100% đơn hàng.",
+            why: "Không rớt một đơn nào, số tiền của tất cả khách hàng vẫn khớp tuyệt đối.",
+            file: "app/sweeper.py",
+            activeNodes: ["db_outbox", "sweeper", "mq", "worker", "db_ledger"],
+            edges: [
+              { from: "db_outbox", to: "sweeper", tone: "success", label: "Xả tồn đọng" },
+              { from: "sweeper", to: "mq", tone: "success", label: "Đưa lên" },
+              { from: "mq", to: "worker", tone: "success", label: "Hoàn tất" }
+            ],
+            db: { status: "HOÀN TẤT", token: "#1", lease: "Đã trả", outbox: "Đã gửi hết", ledger: "Đủ 2 dòng", balance: "Khớp 100%" }
+          }
+        ]
+      }
+    ];
+
+    let scIdx = 0;
+    let stIdx = 0;
+    let timer = null;
+    let selectedNode = "api";
+    let currentView = "flow";
+
+    const svgNS = "http://www.w3.org/2000/svg";
+    const edgesLayer = document.getElementById("edges-layer");
+    const nodesLayer = document.getElementById("nodes-layer");
+    const labelsLayer = document.getElementById("labels-layer");
+    const tabsEl = document.getElementById("scenario-tabs");
+    const timelineEl = document.getElementById("step-timeline");
+    const btnPrev = document.getElementById("btn-prev");
+    const btnNext = document.getElementById("btn-next");
+    const btnPlay = document.getElementById("btn-play");
+
+    function el(tag, attrs = {}) {
+      const node = document.createElementNS(svgNS, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      return node;
+    }
+
+    function setView(view) {
+      currentView = view;
+      const isFlow = view === "flow";
+      document.getElementById("panel-flow").classList.toggle("hidden", !isFlow);
+      document.getElementById("panel-glossary").classList.toggle("hidden", isFlow);
+      const bf = document.getElementById("view-flow");
+      const bg = document.getElementById("view-glossary");
+      bf.className = `px-3 py-1.5 rounded-lg transition cursor-pointer ${isFlow ? "bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold" : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]"}`;
+      bg.className = `px-3 py-1.5 rounded-lg transition cursor-pointer ${!isFlow ? "bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold" : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]"}`;
+      if (!isFlow) stopPlay();
+    }
+
+    document.getElementById("view-flow").onclick = () => setView("flow");
+    document.getElementById("view-glossary").onclick = () => setView("glossary");
+
+    function computeEdge(fromId, toId) {
+      const a = NODES[fromId];
+      const b = NODES[toId];
+      const sameRow = Math.abs(a.y - b.y) < 10;
+
+      if (sameRow) {
+        const dir = b.x > a.x ? 1 : -1;
+        const x1 = a.x + dir * (a.w / 2);
+        const y1 = a.y;
+        const x2 = b.x - dir * (b.w / 2 + 4);
+        const y2 = b.y;
+        // Put same-row pill label cleanly ABOVE the node boxes (y=50), NEVER colliding with boxes!
+        return { d: `M ${x1} ${y1} L ${x2} ${y2}`, lx: (x1 + x2) / 2, ly: a.y - 54 };
+      }
+
+      const goingDown = b.y > a.y;
+      const x1 = a.x;
+      const y1 = a.y + (goingDown ? a.h / 2 : -a.h / 2);
+      const x2 = b.x;
+      const y2 = b.y + (goingDown ? -(b.h / 2 + 4) : (b.h / 2 + 4));
+      const midY = (y1 + y2) / 2;
+
+      // Put label squarely in the open corridor BETWEEN swimlanes, avoiding the Tier 2 / Tier 3 headers
+      let ly = midY;
+      if (Math.min(a.y, b.y) < 200 && Math.max(a.y, b.y) > 200) {
+        ly = 172; // open gap between Tier 1 bottom (140) and Tier 2 box top (204)
+      } else if (Math.min(a.y, b.y) < 400 && Math.max(a.y, b.y) > 400) {
+        ly = 376; // open gap between Tier 2 box bottom (342) and Tier 3 label (421)
+      }
+
+      const d = `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
+      return { d, lx: (x1 + x2) / 2, ly };
+    }
+
+    function renderSVG() {
+      const sc = SCENARIOS[scIdx];
+      const step = sc.steps[stIdx];
+      const activeSet = new Set(step.activeNodes);
+
+      edgesLayer.innerHTML = "";
+      labelsLayer.innerHTML = "";
+      nodesLayer.innerHTML = "";
+
+      const placedLabels = [];
+
+      // 1) Draw edges first
+      step.edges.forEach((edge, idx) => {
+        const { d, lx, ly } = computeEdge(edge.from, edge.to);
+        const color = TONE[edge.tone] || "var(--primary)";
+
+        edgesLayer.appendChild(el("path", {
+          d, fill: "none", stroke: color, "stroke-width": "8", opacity: "0.14", "stroke-linecap": "round"
+        }));
+
+        const pid = `beam-${idx}`;
+        edgesLayer.appendChild(el("path", {
+          id: pid, d, fill: "none", stroke: color, "stroke-width": "2.6",
+          "stroke-linecap": "round", class: "edge-beam",
+          "marker-end": `url(#arr-${edge.tone || "primary"})`
+        }));
+
+        const dot = el("circle", { r: "5", fill: color });
+        const anim = el("animateMotion", { dur: "1.4s", repeatCount: "indefinite", rotate: "auto" });
+        const mp = el("mpath", {});
+        mp.setAttributeNS("http://www.w3.org/1999/xlink", "href", `#${pid}`);
+        anim.appendChild(mp);
+        dot.appendChild(anim);
+        edgesLayer.appendChild(dot);
+
+        // Save label for top layer with simple collision avoidance
+        if (edge.label) {
+          const w = Math.max(60, edge.label.length * 7.6 + 20);
+          let adjY = ly;
+          for (const prev of placedLabels) {
+            if (Math.abs(prev.x - lx) < (prev.w + w) / 2 + 8 && Math.abs(prev.y - adjY) < 24) {
+              adjY = prev.y - 26;
+            }
+          }
+          // Clamp inside viewBox
+          const adjX = Math.max(w / 2 + 8, Math.min(1000 - w / 2 - 8, lx));
+          adjY = Math.max(38, adjY);
+          placedLabels.push({ x: adjX, y: adjY, w, text: edge.label, color });
+        }
+      });
+
+      // 2) Draw nodes
+      for (const [id, n] of Object.entries(NODES)) {
+        const isActive = activeSet.has(id);
+        const isSelected = selectedNode === id;
+        const strokeColor = isActive
+          ? (TONE[step.tone] || "var(--primary)")
+          : isSelected
+            ? "var(--primary)"
+            : "var(--border)";
+
+        const g = el("g", {
+          class: `svg-node ${isActive ? "" : "node-muted"}`,
+          transform: `translate(${n.x - n.w / 2}, ${n.y - n.h / 2})`
+        });
+        g.addEventListener("click", () => {
+          selectedNode = id;
+          renderInspector();
+          renderSVG();
+        });
+
+        if (isActive) {
+          g.appendChild(el("rect", {
+            x: -3.5, y: -3.5, width: n.w + 7, height: n.h + 7, rx: 15,
+            fill: "none", stroke: strokeColor, "stroke-width": "2", opacity: "0.28"
+          }));
+        }
+
+        g.appendChild(el("rect", {
+          class: "node-frame", x: 0, y: 0, width: n.w, height: n.h, rx: 12,
+          fill: "var(--card)", stroke: strokeColor, "stroke-width": isActive ? "2.2" : "1.1"
+        }));
+
+        g.appendChild(el("rect", {
+          x: 11, y: 17, width: 38, height: 38, rx: 10,
+          fill: "var(--content)", stroke: isActive ? strokeColor : "var(--card-border)", "stroke-width": "1"
+        }));
+        const ig = el("g", {
+          transform: "translate(20, 26) scale(0.84)",
+          fill: "none", stroke: isActive ? strokeColor : "var(--muted-foreground)",
+          "stroke-width": "2.2", "stroke-linecap": "round", "stroke-linejoin": "round"
+        });
+        ig.innerHTML = ICONS[n.icon] || ICONS.table;
+        g.appendChild(ig);
+
+        const t1 = el("text", {
+          x: 58, y: 33, "font-size": "13.5", "font-weight": "700", fill: "var(--foreground)"
+        });
+        t1.textContent = n.title;
+        g.appendChild(t1);
+
+        const t2 = el("text", {
+          x: 58, y: 51, "font-size": "12", fill: "var(--muted-foreground)"
+        });
+        t2.textContent = n.sub;
+        g.appendChild(t2);
+
+        nodesLayer.appendChild(g);
+      }
+
+      // 3) Draw pill labels on very top layer so they are ALWAYS readable
+      placedLabels.forEach((lbl) => {
+        labelsLayer.appendChild(el("rect", {
+          x: lbl.x - lbl.w / 2, y: lbl.y - 11, width: lbl.w, height: 22, rx: 11,
+          fill: "var(--background)", stroke: lbl.color, "stroke-width": "1.5"
+        }));
+        const txt = el("text", {
+          x: lbl.x, y: lbl.y + 4, "text-anchor": "middle",
+          "font-size": "12", "font-weight": "700", fill: "var(--foreground)"
+        });
+        txt.textContent = lbl.text;
+        labelsLayer.appendChild(txt);
+      });
+    }
+
+    function renderInspector() {
+      const n = NODES[selectedNode] || NODES.api;
+      document.getElementById("inspector-title").textContent = n.title;
+      document.getElementById("inspector-body").textContent = n.desc;
+      document.getElementById("inspector-file").textContent = n.file;
+    }
+
+    function renderTabs() {
+      tabsEl.innerHTML = "";
+      SCENARIOS.forEach((sc, i) => {
+        const active = i === scIdx;
+        const b = document.createElement("button");
+        b.className = `inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition cursor-pointer shrink-0 ${
+          active
+            ? "bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-semibold"
+            : "bg-[var(--card)] text-[var(--muted-foreground)] border-[var(--border)] hover:text-[var(--foreground)] hover:border-[var(--primary)]"
+        }`;
+        b.innerHTML = `<span class="font-mono opacity-80">${sc.code}</span><span>${sc.label}</span>`;
+        b.onclick = () => { stopPlay(); scIdx = i; stIdx = 0; render(); };
+        tabsEl.appendChild(b);
+      });
+    }
+
+    function render() {
+      renderTabs();
+      const sc = SCENARIOS[scIdx];
+      const step = sc.steps[stIdx];
+      const color = TONE[step.tone] || "var(--primary)";
+
+      document.getElementById("scenario-code").textContent = sc.code;
+      document.getElementById("scenario-title").textContent = sc.title;
+      document.getElementById("step-counter").textContent = `${stIdx + 1} / ${sc.steps.length}`;
+      document.getElementById("step-title").textContent = step.title;
+      document.getElementById("step-desc").textContent = step.desc;
+      document.getElementById("step-why").textContent = step.why;
+      document.getElementById("step-file-chip").textContent = step.file;
+
+      const pill = document.getElementById("step-pill");
+      pill.style.color = color;
+      pill.style.borderColor = color;
+      document.getElementById("step-pill-dot").style.background = color;
+      document.getElementById("step-pill-text").textContent = step.pill;
+      document.getElementById("why-box").style.borderColor = color;
+
+      const stEl = document.getElementById("db-status");
+      stEl.textContent = step.db.status;
+      stEl.style.color = color;
+      stEl.style.borderColor = color;
+      document.getElementById("db-token").textContent = step.db.token;
+      document.getElementById("db-lease").textContent = step.db.lease;
+      document.getElementById("db-outbox").textContent = step.db.outbox;
+      document.getElementById("db-ledger").textContent = step.db.ledger;
+      document.getElementById("db-balance").textContent = step.db.balance;
+
+      timelineEl.innerHTML = "";
+      sc.steps.forEach((_, i) => {
+        const seg = document.createElement("button");
+        seg.className = "h-2 flex-1 rounded-full transition-all cursor-pointer";
+        seg.style.background = i <= stIdx ? color : "var(--border)";
+        seg.style.opacity = i === stIdx ? "1" : i < stIdx ? "0.4" : "0.55";
+        seg.onclick = () => { stopPlay(); stIdx = i; render(); };
+        timelineEl.appendChild(seg);
+      });
+
+      btnPrev.disabled = stIdx === 0;
+      btnPrev.style.opacity = stIdx === 0 ? "0.4" : "1";
+      btnNext.disabled = stIdx === sc.steps.length - 1;
+      btnNext.style.opacity = stIdx === sc.steps.length - 1 ? "0.4" : "1";
+
+      if (step.activeNodes.length > 0 && !step.activeNodes.includes(selectedNode)) {
+        selectedNode = step.activeNodes[0];
+      }
+
+      renderSVG();
+      renderInspector();
+    }
+
+    function stopPlay() {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+        btnPlay.textContent = "▶ Tự chạy";
+      }
+    }
+
+    function togglePlay() {
+      if (timer) { stopPlay(); return; }
+      if (stIdx >= SCENARIOS[scIdx].steps.length - 1) { stIdx = 0; render(); }
+      btnPlay.textContent = "⏸ Dừng";
+      timer = setInterval(() => {
+        if (stIdx < SCENARIOS[scIdx].steps.length - 1) {
+          stIdx++;
+          render();
+        } else {
+          stopPlay();
+        }
+      }, 2500);
+    }
+
+    btnPrev.onclick = () => { stopPlay(); if (stIdx > 0) { stIdx--; render(); } };
+    btnNext.onclick = () => { stopPlay(); if (stIdx < SCENARIOS[scIdx].steps.length - 1) { stIdx++; render(); } };
+    btnPlay.onclick = togglePlay;
+
+    window.addEventListener("keydown", (e) => {
+      if (currentView !== "flow") return;
+      if (e.key === "ArrowRight") { stopPlay(); if (stIdx < SCENARIOS[scIdx].steps.length - 1) { stIdx++; render(); } }
+      else if (e.key === "ArrowLeft") { stopPlay(); if (stIdx > 0) { stIdx--; render(); } }
+      else if (e.key === " " && e.target === document.body) { e.preventDefault(); togglePlay(); }
+    });
+
+    setView("flow");
+    render();
+  </script>
+</body>
+</html>

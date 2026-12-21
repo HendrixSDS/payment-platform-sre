@@ -19,7 +19,12 @@ from conftest import ALICE_ID, MERCHANT_ID, FakeMessage, make_settings, queue_me
 
 from app.common.db import Database
 from app.common.mq import MAX_PAYLOAD_BYTES
-from app.dlq_handler import _extract_transaction_id, _source_queue, handle_message
+from app.dlq_handler import (
+    _extract_transaction_id,
+    _source_queue,
+    handle_message,
+    redrive_dead_letter,
+)
 
 _TX_ID = UUID("00000000-0000-0000-0000-0000000000e5")
 _OUTBOX_ID = UUID("00000000-0000-0000-0000-0000000000f5")
@@ -608,3 +613,49 @@ async def test_real_broker_dead_letter_is_parked_with_broker_x_death(
         tx = await cursor.fetchone()
         assert tx["status"] == "DEAD_LETTERED"
         assert tx["fencing_token"] == 1
+
+
+async def test_redrive_dead_letter_moves_tx_to_pending_and_emits_outbox(db: Database):
+    await _insert_pending_tx(db, _TX_ID, "test-dlq-redrive-01")
+    message = _Msg(
+        json.dumps({"transaction_id": str(_TX_ID), "v": 1}).encode(),
+        message_id=str(_OUTBOX_ID),
+    )
+    await handle_message(db, make_settings(instance_id="test-dlq"), message, asyncio.Event())
+
+    async with db.transaction(actor="test-assert") as conn:
+        cursor = await conn.execute(
+            "SELECT id FROM dead_letter_messages WHERE message_id = %s",
+            (str(_OUTBOX_ID),),
+        )
+        dlq_id = (await cursor.fetchone())["id"]
+
+    assert await redrive_dead_letter(db, "sre-test", dlq_id, "sre-alice", "fixed bug") is True
+    # Second redrive is a no-op (row is already REDRIVEN).
+    assert await redrive_dead_letter(db, "sre-test", dlq_id, "sre-alice") is False
+
+    async with db.transaction(actor="test-assert") as conn:
+        tx = await (
+            await conn.execute(
+                "SELECT status, failure_code FROM transactions WHERE id = %s", (_TX_ID,)
+            )
+        ).fetchone()
+        assert tx["status"] == "PENDING"
+        assert tx["failure_code"] is None
+
+        dlm = await (
+            await conn.execute(
+                "SELECT status, resolved_by, resolution_note FROM dead_letter_messages WHERE id = %s",
+                (dlq_id,),
+            )
+        ).fetchone()
+        assert dlm["status"] == "REDRIVEN"
+        assert dlm["resolved_by"] == "sre-alice"
+        assert dlm["resolution_note"] == "fixed bug"
+
+        outbox = await (
+            await conn.execute(
+                "SELECT payload FROM outbox_events WHERE aggregate_id = %s", (_TX_ID,)
+            )
+        ).fetchone()
+        assert outbox["payload"]["metadata"]["reason"] == "redrive"

@@ -39,6 +39,7 @@ from app.common.mq import connect_robust, get_channel, publish_message
 logger = logging.getLogger(__name__)
 
 _BATCH_SIZE = 100
+_PUBLISH_CONCURRENCY = 10
 
 _SELECT_SQL = """
 SELECT id, aggregate_id, event_type, routing_key, payload, publish_attempts
@@ -87,14 +88,14 @@ async def publish_batch(db: Database, channel: AbstractChannel, settings: Settin
     """Publish one batch of unpublished outbox rows; return row count."""
     confirmed: list[Any] = []
     failures: list[tuple[Any, int, str]] = []
-    async with db.transaction(actor=f"sweeper-{settings.instance_id}") as conn:
-        cursor = await conn.execute(_SELECT_SQL, (_BATCH_SIZE,))
-        rows = await cursor.fetchall()
-        for row in rows:
-            body = json.dumps(row["payload"], separators=(",", ":")).encode("utf-8")
-            correlation_id, traceparent, tracestate = _context_from_payload(
-                row["payload"], row["aggregate_id"]
-            )
+    semaphore = asyncio.Semaphore(_PUBLISH_CONCURRENCY)
+
+    async def _publish_one(row: dict[str, Any]) -> tuple[bool, Any, int, str]:
+        body = json.dumps(row["payload"], separators=(",", ":")).encode("utf-8")
+        correlation_id, traceparent, tracestate = _context_from_payload(
+            row["payload"], row["aggregate_id"]
+        )
+        async with semaphore:
             with request_context(correlation_id, traceparent, tracestate):
                 header_traceparent = get_traceparent()
                 header_tracestate = get_tracestate()
@@ -120,7 +121,7 @@ async def publish_batch(db: Database, channel: AbstractChannel, settings: Settin
                         },
                         timeout=settings.rabbitmq_publish_timeout_seconds,
                     )
-                    confirmed.append(row["id"])
+                    return (True, row["id"], int(row["publish_attempts"]), "")
                 except Exception as exc:  # noqa: BLE001 - per-message publish failure
                     OUTBOX_PUBLISH_ERRORS_TOTAL.inc()
                     # asyncio.TimeoutError has an empty str(); keep the
@@ -134,9 +135,18 @@ async def publish_batch(db: Database, channel: AbstractChannel, settings: Settin
                         error_text,
                         extra={"transaction_id": str(row["aggregate_id"])},
                     )
-                    failures.append(
-                        (row["id"], int(row["publish_attempts"]), error_text[:500])
-                    )
+                    return (False, row["id"], int(row["publish_attempts"]), error_text[:500])
+
+    async with db.transaction(actor=f"sweeper-{settings.instance_id}") as conn:
+        cursor = await conn.execute(_SELECT_SQL, (_BATCH_SIZE,))
+        rows = await cursor.fetchall()
+        if rows:
+            results = await asyncio.gather(*(_publish_one(row) for row in rows))
+            for ok, row_id, attempts, error_text in results:
+                if ok:
+                    confirmed.append(row_id)
+                else:
+                    failures.append((row_id, attempts, error_text))
 
         if confirmed:
             await conn.execute(_MARK_PUBLISHED_SQL, (confirmed,))

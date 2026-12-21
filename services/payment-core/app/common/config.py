@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     # Safety-net scanners (DESIGN.md section 5).
     reaper_interval_seconds: int = Field(default=30, ge=1)
     reconciler_interval_seconds: int = Field(default=15, ge=1)
+    # Retention for already-published outbox rows (0 disables pruning).
+    outbox_retention_days: int = Field(default=7, ge=0)
 
     # Prometheus metrics endpoint.
     metrics_port: int = Field(default=9090, ge=1, le=65535)
@@ -106,6 +108,20 @@ class Settings(BaseSettings):
                 "HEARTBEAT_SECONDS "
                 f"({self.heartbeat_seconds}) must be < LEASE_SECONDS "
                 f"({self.lease_seconds}); DESIGN.md section 9 uses lease / 3"
+            )
+        chaos_enabled = (
+            self.chaos_crash_after_claim
+            or self.chaos_provider_timeout
+            or self.chaos_delay_ms > 0
+        )
+        if chaos_enabled and self.environment.lower() not in {
+            "local",
+            "test",
+            "dev",
+            "development",
+        }:
+            raise ValueError(
+                f"Chaos flags must not be enabled when ENVIRONMENT={self.environment!r}"
             )
         return self
 

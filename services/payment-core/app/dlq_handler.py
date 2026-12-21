@@ -13,6 +13,7 @@ when the message is finally ACKed.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
@@ -404,9 +405,107 @@ async def _handle_message(
     await message.ack()
 
 
+async def redrive_dead_letter(
+    db: Database,
+    actor: str,
+    dlq_id: int,
+    resolved_by: str,
+    note: str | None = None,
+) -> bool:
+    """Safely redrive one OPEN dead-lettered transaction via the outbox.
+
+    Implements DESIGN.md section 4.4 atomically: moves the linked
+    transaction from DEAD_LETTERED back to PENDING, emits a fresh
+    ``payment.requested`` outbox event (``reason=redrive``), and marks
+    the ``dead_letter_messages`` row as ``REDRIVEN``.
+    """
+    async with db.transaction(actor=actor) as conn:
+        cursor = await conn.execute(
+            """
+            SELECT id, transaction_id
+            FROM dead_letter_messages
+            WHERE id = %s AND status = 'OPEN'
+            FOR UPDATE
+            """,
+            (dlq_id,),
+        )
+        dlm = await cursor.fetchone()
+        if dlm is None or dlm["transaction_id"] is None:
+            return False
+        tx_id = dlm["transaction_id"]
+
+        cursor = await conn.execute(
+            """
+            UPDATE transactions
+            SET status = 'PENDING', failure_code = NULL, failure_message = NULL
+            WHERE id = %s AND status = 'DEAD_LETTERED'
+            """,
+            (tx_id,),
+        )
+        if cursor.rowcount == 0:
+            return False
+
+        await conn.execute(
+            """
+            INSERT INTO outbox_events (aggregate_id, event_type, routing_key, payload)
+            VALUES (%s, 'payment.requested', 'payment.process', %s)
+            """,
+            (
+                tx_id,
+                Jsonb(
+                    {
+                        "transaction_id": str(tx_id),
+                        "v": 1,
+                        "metadata": {
+                            "event_type": "payment.requested",
+                            "reason": "redrive",
+                            "correlation_id": str(tx_id),
+                        },
+                    }
+                ),
+            ),
+        )
+        await conn.execute(
+            """
+            UPDATE dead_letter_messages
+            SET status = 'REDRIVEN', resolved_at = now(),
+                resolved_by = %s, resolution_note = %s
+            WHERE id = %s AND status = 'OPEN'
+            """,
+            (resolved_by, note, dlq_id),
+        )
+    logger.info(
+        "redrove dead_letter_id=%s tx=%s by=%s",
+        dlq_id,
+        tx_id,
+        resolved_by,
+        extra={"transaction_id": str(tx_id)},
+    )
+    return True
+
+
 async def main() -> None:
+    parser = argparse.ArgumentParser(description="Payment DLQ handler & redrive tool")
+    parser.add_argument("--redrive", type=int, help="Redrive a single OPEN dead_letter_messages.id")
+    parser.add_argument("--by", default="sre-cli", help="Operator identity for redrive audit")
+    parser.add_argument("--note", default=None, help="Optional resolution note")
+    args = parser.parse_args()
+
     settings = get_settings()
     configure_logging(settings, "dlq-handler")
+
+    if args.redrive is not None:
+        db = Database(settings)
+        await db.connect()
+        try:
+            ok = await redrive_dead_letter(
+                db, f"dlq-redrive-{args.by}", args.redrive, args.by, args.note
+            )
+            if not ok:
+                raise SystemExit(f"dead_letter_messages id={args.redrive} cannot be redriven")
+        finally:
+            await db.close()
+        return
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):

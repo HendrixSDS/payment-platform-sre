@@ -2,8 +2,8 @@
 
 Hệ thống thanh toán mẫu tập trung vào **độ tin cậy**: DB là nguồn sự thật,
 RabbitMQ chỉ là "chuông báo", và mọi cơ chế ở tầng ứng dụng đều có một chốt
-chặn ở tầng DB (UNIQUE, CHECK, trigger). Thiết kế đầy đủ nằm ở
-[`docs/DESIGN.md`](docs/DESIGN.md).
+chặn ở tầng DB (UNIQUE, CHECK, trigger). Thiết kế đầy đủ nằm ở [`docs/DESIGN.md`](docs/DESIGN.md).
+Xem sơ đồ luồng tương tác trực quan (mở trực tiếp bằng trình duyệt): [`docs/architecture-visualizer.html`](docs/architecture-visualizer.html).
 
 Repo gồm hai giai đoạn đã hoàn thành:
 
@@ -104,7 +104,9 @@ Dịch vụ sau khi lên:
 .
 ├── .dockerignore                       # loại .git/.env/tests/chaos-tests/docs khỏi build context
 ├── .github/workflows/ci.yml            # CI: smoke test fail-fast + ruff/pytest + Trivy scan image
-├── docs/DESIGN.md                      # Thiết kế nghiệp vụ & schema
+├── docs/
+│   ├── DESIGN.md                       # Thiết kế nghiệp vụ & schema
+│   └── architecture-visualizer.html    # Sơ đồ luồng tương tác (standalone, mở bằng trình duyệt)
 ├── contracts/
 │   └── payment-event.schema.json       # JSON Schema cho payment.requested / payment.completed
 ├── db/

@@ -42,18 +42,56 @@ FOR UPDATE OF t SKIP LOCKED
 """
 
 
+_PRUNE_OUTBOX_SQL = """
+WITH old AS (
+  SELECT id FROM outbox_events
+  WHERE published_at IS NOT NULL
+    AND published_at < now() - make_interval(days => %s)
+  ORDER BY published_at
+  LIMIT %s
+  FOR UPDATE SKIP LOCKED
+)
+DELETE FROM outbox_events
+WHERE id IN (SELECT id FROM old)
+"""
+
+
 async def reap_once(db: Database, actor: str) -> int:
     async with db.transaction(actor=actor) as conn:
         cursor = await conn.execute(_REAPER_SQL)
         return cursor.rowcount
 
 
-async def run_reaper(db: Database, interval_seconds: int, actor: str, stop_event: asyncio.Event) -> None:
+async def prune_published_outbox(
+    db: Database, actor: str, retention_days: int, limit: int = 500
+) -> int:
+    """Delete already-published outbox rows older than ``retention_days``."""
+    if retention_days <= 0:
+        return 0
+    async with db.transaction(actor=actor) as conn:
+        cursor = await conn.execute(_PRUNE_OUTBOX_SQL, (retention_days, limit))
+        return cursor.rowcount
+
+
+async def run_reaper(
+    db: Database,
+    interval_seconds: int,
+    actor: str,
+    stop_event: asyncio.Event,
+    retention_days: int = 7,
+) -> None:
     while not stop_event.is_set():
         try:
             inserted = await reap_once(db, actor)
             if inserted:
                 logger.info("reaper re-emitted %s payment.requested event(s)", inserted)
+            pruned = await prune_published_outbox(db, actor, retention_days)
+            if pruned:
+                logger.info(
+                    "reaper pruned %s published outbox event(s) older than %sd",
+                    pruned,
+                    retention_days,
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -82,6 +120,7 @@ async def main() -> None:
             settings.reaper_interval_seconds,
             f"reaper-{settings.instance_id}",
             stop_event,
+            retention_days=settings.outbox_retention_days,
         )
     finally:
         # run_reaper above finished its current cycle before exiting

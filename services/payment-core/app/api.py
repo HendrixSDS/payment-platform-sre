@@ -281,7 +281,7 @@ async def get_account(request: Request, account_id: UUID) -> dict[str, Any]:
         row = await cursor.fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="account not found")
-    view = dict(row)
+    view = {key: _jsonable(value) for key, value in row.items()}
     view["account_id"] = str(row["id"])
     view["id"] = str(row["id"])
     return view

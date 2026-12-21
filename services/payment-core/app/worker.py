@@ -232,9 +232,71 @@ async def _handle_transient(
 async def _provider_timeout_path(
     db: Database, settings: Settings, tx_id: UUID, token: int
 ) -> str:
-    """Mock provider timeout: SENT attempt, lost response, UNKNOWN."""
+    """Mock provider timeout: pre-check funds, SENT attempt, lost response, UNKNOWN."""
     actor = f"worker-{settings.instance_id}"
     async with db.transaction(actor=actor) as conn:
+        # Pre-check accounts & funds before calling the external provider
+        # (DESIGN.md section 6) so we never charge an external provider
+        # when the internal wallet cannot cover the transfer.
+        cursor = await conn.execute(
+            """
+            SELECT source_account_id, destination_account_id, amount_minor
+            FROM transactions
+            WHERE id = %s AND status = 'PROCESSING' AND fencing_token = %s
+            FOR UPDATE
+            """,
+            (tx_id, token),
+        )
+        tx = await cursor.fetchone()
+        if tx is None:
+            return "lost_lease"
+
+        src = tx["source_account_id"]
+        dst = tx["destination_account_id"]
+        amount = int(tx["amount_minor"])
+
+        cursor = await conn.execute(
+            """
+            SELECT id, status, balance_minor, allow_negative
+            FROM accounts
+            WHERE id IN (%s, %s)
+            ORDER BY id
+            FOR SHARE
+            """,
+            (src, dst),
+        )
+        accounts = {row["id"]: row for row in await cursor.fetchall()}
+        src_acc = accounts.get(src)
+        dst_acc = accounts.get(dst)
+        if (
+            src_acc is None
+            or src_acc["status"] != "ACTIVE"
+            or (not src_acc["allow_negative"] and int(src_acc["balance_minor"]) < amount)
+        ):
+            await conn.execute(
+                """
+                UPDATE transactions
+                SET status = 'FAILED', failure_code = 'INSUFFICIENT_FUNDS',
+                    failure_message = 'insufficient funds or inactive source account',
+                    lease_owner = NULL, lease_expires_at = NULL, finished_at = now()
+                WHERE id = %s AND fencing_token = %s
+                """,
+                (tx_id, token),
+            )
+            return "failed"
+        if dst_acc is None or dst_acc["status"] != "ACTIVE":
+            await conn.execute(
+                """
+                UPDATE transactions
+                SET status = 'FAILED', failure_code = 'DESTINATION_UNAVAILABLE',
+                    failure_message = 'destination account missing or not ACTIVE',
+                    lease_owner = NULL, lease_expires_at = NULL, finished_at = now()
+                WHERE id = %s AND fencing_token = %s
+                """,
+                (tx_id, token),
+            )
+            return "failed"
+
         await conn.execute(
             """
             INSERT INTO provider_attempts (transaction_id, fencing_token, provider_request_id, status)

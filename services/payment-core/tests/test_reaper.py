@@ -13,7 +13,7 @@ from uuid import UUID
 from conftest import ALICE_ID, MERCHANT_ID
 
 from app.common.db import Database
-from app.reaper import reap_once
+from app.reaper import prune_published_outbox, reap_once
 
 _TX_ID = UUID("00000000-0000-0000-0000-0000000000c1")
 
@@ -135,3 +135,35 @@ async def test_reaper_reemits_old_pending_transaction(db: Database):
         == 1
     )
     assert await reap_once(db, "test-reaper") == 0
+
+
+async def test_reaper_prunes_only_old_published_outbox_rows(db: Database):
+    now = datetime.now(UTC)
+    await _insert(
+        db,
+        status="PENDING",
+        lease_expires_at=None,
+        updated_at=now,
+        key="test-reaper-prune-01",
+    )
+    async with db.transaction(actor="test-setup") as conn:
+        # 1 old published (should be pruned), 1 fresh published, 1 unpublished
+        await conn.execute(
+            """
+            INSERT INTO outbox_events (aggregate_id, event_type, routing_key, payload, published_at)
+            VALUES
+              (%s, 'payment.requested', 'payment.process', '{"v":1}'::jsonb, now() - interval '10 days'),
+              (%s, 'payment.requested', 'payment.process', '{"v":1}'::jsonb, now() - interval '1 day'),
+              (%s, 'payment.requested', 'payment.process', '{"v":1}'::jsonb, NULL)
+            """,
+            (_TX_ID, _TX_ID, _TX_ID),
+        )
+
+    assert await prune_published_outbox(db, "test-reaper", retention_days=0) == 0
+    assert await prune_published_outbox(db, "test-reaper", retention_days=7) == 1
+    assert (
+        await _scalar(
+            db, "SELECT count(*) AS n FROM outbox_events WHERE aggregate_id = %s", (_TX_ID,)
+        )
+        == 2
+    )
