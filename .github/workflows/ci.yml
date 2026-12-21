@@ -290,8 +290,8 @@ jobs:
           # Layer 1 (blocking): fail the job on any CRITICAL finding.
           trivy image --exit-code 1 --severity CRITICAL "$IMAGE_TAG" | tee trivy-critical.txt
           # Layer 2 (non-blocking report): HIGH OS-base findings are tracked
-          # under C-2 / a dedicated base-image refresh PR (56 HIGH as of Phase
-          # 2.1A: 9 fixed / 47 unfixed Debian 13.8). Do NOT silently silence
+          # under C-2 / a dedicated base-image refresh PR (baseline: 51 HIGH:
+          # 0 fixed / 51 unfixed Debian 13.8). Do NOT silently silence
           # them with --ignore-unfixed; the full HIGH report is uploaded.
           trivy image --exit-code 0 --severity HIGH --format json --output trivy-high.json "$IMAGE_TAG"
           trivy image --exit-code 0 --severity HIGH "$IMAGE_TAG" | tee trivy-high.txt
@@ -308,10 +308,49 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-      # [Chặng 2.2 placeholder] deploy/k8s/ does not exist yet. Once it does,
-      # add a blocking kustomize validation step here, e.g.:
-      #   kustomize build deploy/k8s/overlays/local > /dev/null
-      # Deliberately not enabled in 2.1B so CI stays green until 2.2 lands.
+      # Phase 2.2: blocking validation of the Kubernetes manifests.
+      # kustomize 5.8.3 is pinned with its official SHA256 (taken from the
+      # release's checksums.txt, kustomize_v5.8.3_linux_amd64.tar.gz), the
+      # same approach as Trivy and gitleaks. This only proves the overlay
+      # renders; it does not prove the Pods run (that needs a cluster).
+      - name: Step 4 - kustomize build (blocking) and namespace check
+        env:
+          KUSTOMIZE_VERSION: "5.8.3"
+          KUSTOMIZE_SHA256: "cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61"
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$RUNNER_TEMP/kustomize.tar.gz" \
+            "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+          echo "${KUSTOMIZE_SHA256}  $RUNNER_TEMP/kustomize.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/kustomize.tar.gz" -C "$HOME/.local/bin" kustomize
+          export PATH="$HOME/.local/bin:$PATH"
+          kustomize version
+          kustomize build deploy/k8s/overlays/local > /dev/null
+          # A kustomize build also succeeds when `namespace:` is missing, in
+          # which case resources would land in the kubectl context namespace
+          # and bypass the PodSecurity `restricted` labels. Fail on that.
+          kustomize build deploy/k8s/overlays/local > rendered.yaml
+          python3 - <<'PY'
+          import re
+          import sys
+
+          docs = open("rendered.yaml", encoding="utf-8").read().split("\n---\n")
+          bad = []
+          for doc in docs:
+              kind = re.search(r"^kind: (\S+)", doc, re.MULTILINE)
+              if kind is None or kind.group(1) == "Namespace":
+                  continue
+              if not re.search(r"^  namespace: payment-platform$", doc, re.MULTILINE):
+                  name = re.search(r"^  name: (\S+)", doc, re.MULTILINE)
+                  bad.append(f"{kind.group(1)}/{name.group(1) if name else '?'}")
+          if bad:
+              print("NAMESPACE CHECK FAILED, not in payment-platform:")
+              for item in bad:
+                  print(f"  - {item}")
+              sys.exit(1)
+          print(f"NAMESPACE CHECK PASSED: {len(docs)} documents")
+          PY
 
   secret-scan:
     name: gitleaks (working tree + git history)

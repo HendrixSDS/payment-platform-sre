@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment-core-api
+  labels:
+    app.kubernetes.io/name: payment-core
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: payment-core
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP

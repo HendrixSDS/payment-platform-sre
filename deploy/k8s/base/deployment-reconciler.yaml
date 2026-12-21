@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-core-reconciler
+  labels:
+    app.kubernetes.io/name: payment-core
+    app.kubernetes.io/component: reconciler
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  # Single owner of the invariant collector (DESIGN.md #8): never scale.
+  replicas: 1
+  # Recreate: stop the old pod before starting the new one, so two
+  # collectors never overlap during a rollout.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: payment-core
+      app.kubernetes.io/component: reconciler
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: payment-core
+        app.kubernetes.io/component: reconciler
+        app.kubernetes.io/part-of: payment-platform
+    spec:
+      serviceAccountName: payment-core
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: reconciler
+          image: payment-core
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.reconciler"]
+          ports:
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: payment-core-config
+            - secretRef:
+                name: payment-core-secret
+          # `env` takes precedence over `envFrom`, so this overrides the
+          # ConfigMap's "false". The ONLY Deployment that sets it to true.
+          env:
+            - name: ENABLE_INVARIANT_COLLECTOR
+              value: "true"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          # No readinessProbe (no traffic). Liveness is local-only (no DB).
+          livenessProbe:
+            tcpSocket:
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

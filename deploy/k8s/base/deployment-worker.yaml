@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-core-worker
+  labels:
+    app.kubernetes.io/name: payment-core
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: payment-platform
+spec:
+  # Workers coordinate through DB leases, so they scale horizontally.
+  # Total DB connections = pods x DB_POOL_MAX_SIZE.
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: payment-core
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: payment-core
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: payment-platform
+    spec:
+      serviceAccountName: payment-core
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Equal to LEASE_SECONDS: time to finish the in-flight message.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: payment-core
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.worker"]
+          ports:
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: payment-core-config
+            - secretRef:
+                name: payment-core-secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          # No readinessProbe: a worker receives no traffic (it pulls from
+          # RabbitMQ). Liveness checks only the local metrics socket, never
+          # the DB, so a DB blip cannot restart every pod at once.
+          livenessProbe:
+            tcpSocket:
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

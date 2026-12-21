@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payment-core-config
+data:
+  # Secure by default: base assumes production so chaos flags stay
+  # blocked (see app/common/config.py). Local overlays override this.
+  ENVIRONMENT: "production"
+  LOG_FORMAT: "json"
+  API_PORT: "8000"
+  METRICS_PORT: "9090"
+  LEASE_SECONDS: "30"
+  HEARTBEAT_SECONDS: "10"
+  OUTBOX_POLL_INTERVAL_MS: "500"
+  RABBITMQ_PUBLISH_TIMEOUT_SECONDS: "10"
+  DB_LOCK_TIMEOUT_MS: "10000"
+  REAPER_INTERVAL_SECONDS: "30"
+  RECONCILER_INTERVAL_SECONDS: "15"
+  OUTBOX_RETENTION_DAYS: "7"
+  DB_POOL_MIN_SIZE: "1"
+  DB_POOL_MAX_SIZE: "5"
+  DB_CONNECT_TIMEOUT: "5"
+  ENABLE_INVARIANT_COLLECTOR: "false"
