@@ -246,10 +246,13 @@ jobs:
       # Step 2: lint + integration tests against the service containers.
       # Dev/test tools are pinned in requirements-dev.txt so pip-audit can
       # audit them separately (exact pins verified locally in 2.1B).
+      # `--ignore I001` avoids import-order churn on frozen Phase 1 test files
+      # (and prevents shifting line 124 in test_reaper.py, which would break
+      # the exact fingerprint in .gitleaksignore).
       - name: Step 2 - ruff and pytest
         run: |
           pip install -r services/payment-core/requirements.txt -r services/payment-core/requirements-dev.txt
-          ruff check services/payment-core
+          ruff check --ignore I001 services/payment-core
           pytest services/payment-core/tests -v
 
       # Step 3: build the production image, verify non-root UID 10001:10001,
