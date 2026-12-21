@@ -1,0 +1,9 @@
+# Dev/test-only tooling for services/payment-core (not runtime dependencies).
+# Split from requirements.txt so `pip-audit` covers each manifest exactly once.
+# Intentionally does NOT include `-r requirements.txt`.
+# Exact versions verified locally on 2026-12-17 (resolved + install check and
+# wheel availability for CPython 3.12).
+pytest==9.2.0
+pytest-asyncio==1.5.0
+httpx==0.29.0
+ruff==0.17.7

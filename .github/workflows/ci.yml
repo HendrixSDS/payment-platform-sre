@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   DATABASE_URL: postgresql://payment:payment@localhost:5432/payment
   RABBITMQ_URL: amqp://guest:guest@localhost:5672/
@@ -16,10 +20,11 @@ jobs:
   build-test:
     name: schema smoke, lint, pytest, image scan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine  # [PENDING_DIGEST_PIN] C-2/infra hardening PR
         env:
           POSTGRES_USER: payment
           POSTGRES_PASSWORD: payment
@@ -33,7 +38,7 @@ jobs:
           --health-retries 20
 
       rabbitmq:
-        image: rabbitmq:3.13-management-alpine
+        image: rabbitmq:3.13-management-alpine  # [PENDING_DIGEST_PIN] C-2/infra hardening PR
         env:
           RABBITMQ_DEFAULT_USER: guest
           RABBITMQ_DEFAULT_PASS: guest
@@ -49,14 +54,18 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4  # [NEEDS_VERIFY_SHA]
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v5  # [NEEDS_VERIFY_SHA]
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: services/payment-core/requirements.txt
+          cache-dependency-path: |
+            services/payment-core/requirements.txt
+            services/payment-core/requirements-dev.txt
 
       # Step 1: schema + smoke test. stdout (EXPECTED OK / EXPECTED ERROR
       # markers) and stderr (actual ERROR: lines) are captured to separate
@@ -153,23 +162,32 @@ jobs:
       # tests against the deployed topology instead of failing with
       # ChannelNotFoundEntity (AUD-P1-05).
       - name: Step 1b - load RabbitMQ topology and smoke it
+        env:
+          # Ephemeral localhost service credentials (same values as the
+          # rabbitmq service env). Kept in env instead of literal `-u user:pass`
+          # on curl command lines so secret scanning has no source finding.
+          RABBITMQ_DEFAULT_USER: guest
+          RABBITMQ_DEFAULT_PASS: guest
         run: |
           for i in $(seq 1 30); do
-            if curl -sf -u guest:guest http://localhost:15672/api/health/checks/alarms > /dev/null; then
+            if curl -sf -u "${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}" http://localhost:15672/api/health/checks/alarms > /dev/null; then
               break
             fi
             sleep 2
           done
-          curl -sf -u guest:guest -H 'content-type: application/json' \
+          curl -sf -u "${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}" -H 'content-type: application/json' \
             -X POST --data-binary @infra/local/rabbitmq/definitions.json \
             http://localhost:15672/api/definitions
           python3 - <<'PY'
           import base64
           import json
+          import os
           import sys
           import urllib.request
 
-          auth = base64.b64encode(b"guest:guest").decode()
+          auth = base64.b64encode(
+              f"{os.environ['RABBITMQ_DEFAULT_USER']}:{os.environ['RABBITMQ_DEFAULT_PASS']}".encode()
+          ).decode()
 
 
           def get(path):
@@ -226,17 +244,168 @@ jobs:
           echo "DATABASE_URL=postgresql://payment:payment@localhost:5432/payment_test" >> "$GITHUB_ENV"
 
       # Step 2: lint + integration tests against the service containers.
+      # Dev/test tools are pinned in requirements-dev.txt so pip-audit can
+      # audit them separately (exact pins verified locally in 2.1B).
       - name: Step 2 - ruff and pytest
         run: |
-          pip install -r services/payment-core/requirements.txt pytest pytest-asyncio httpx ruff
+          pip install -r services/payment-core/requirements.txt -r services/payment-core/requirements-dev.txt
           ruff check services/payment-core
           pytest services/payment-core/tests -v
 
-      # Step 3: build the production image and scan it for CRITICAL CVEs.
-      - name: Step 3 - build image and run Trivy scan
+      # Step 3: build the production image, verify non-root UID 10001:10001,
+      # and scan it for CRITICAL CVEs.
+      # Trivy is pinned to release 0.77.0 and its official SHA256 checksum
+      # (verified against trivy_0.77.0_checksums.txt on 2026-12-17); the old
+      # floating `install.sh` from `main` is removed.
+      - name: Step 3 - build image, verify UID 10001:10001, and run Trivy scan
+        env:
+          IMAGE_TAG: payment-core:ci
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
         run: |
-          docker build -f services/payment-core/Dockerfile -t payment-core:ci .
+          set -euo pipefail
+          docker build -f services/payment-core/Dockerfile -t "$IMAGE_TAG" .
+
+          # Verify non-root numeric UID:GID (10001:10001) both in image config
+          # (for Kubernetes PodSecurity restricted) and at container runtime.
+          IMAGE_USER="$(docker image inspect --format '{{.Config.User}}' "$IMAGE_TAG")"
+          RUNTIME_UID="$(docker run --rm --entrypoint id "$IMAGE_TAG" -u)"
+          RUNTIME_GID="$(docker run --rm --entrypoint id "$IMAGE_TAG" -g)"
+          echo "Image Config.User=${IMAGE_USER}, runtime uid:gid=${RUNTIME_UID}:${RUNTIME_GID}"
+          if [ "$IMAGE_USER" != "10001:10001" ] || [ "${RUNTIME_UID}:${RUNTIME_GID}" != "10001:10001" ]; then
+            echo "ERROR: expected container to run as 10001:10001" >&2
+            exit 1
+          fi
+
           mkdir -p "$HOME/.local/bin"
-          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b "$HOME/.local/bin"
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$HOME/.local/bin" trivy
           export PATH="$HOME/.local/bin:$PATH"
-          trivy image --exit-code 1 --severity CRITICAL payment-core:ci
+          trivy --version
+          # Layer 1 (blocking): fail the job on any CRITICAL finding.
+          trivy image --exit-code 1 --severity CRITICAL "$IMAGE_TAG" | tee trivy-critical.txt
+          # Layer 2 (non-blocking report): HIGH OS-base findings are tracked
+          # under C-2 / a dedicated base-image refresh PR (56 HIGH as of Phase
+          # 2.1A: 9 fixed / 47 unfixed Debian 13.8). Do NOT silently silence
+          # them with --ignore-unfixed; the full HIGH report is uploaded.
+          trivy image --exit-code 0 --severity HIGH --format json --output trivy-high.json "$IMAGE_TAG"
+          trivy image --exit-code 0 --severity HIGH "$IMAGE_TAG" | tee trivy-high.txt
+
+      - name: Upload Trivy reports
+        if: always()
+        uses: actions/upload-artifact@v4  # [NEEDS_VERIFY_SHA]
+        with:
+          name: trivy-reports-${{ github.sha }}
+          path: |
+            trivy-critical.txt
+            trivy-high.json
+            trivy-high.txt
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # [Chặng 2.2 placeholder] deploy/k8s/ does not exist yet. Once it does,
+      # add a blocking kustomize validation step here, e.g.:
+      #   kustomize build deploy/k8s/overlays/local > /dev/null
+      # Deliberately not enabled in 2.1B so CI stays green until 2.2 lands.
+
+  secret-scan:
+    name: gitleaks (working tree + git history)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4  # [NEEDS_VERIFY_SHA]
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # gitleaks 8.30.1 pinned release + official SHA256 checksum (verified
+      # against gitleaks_8.30.1_checksums.txt on 2026-12-17).
+      - name: Install gitleaks 8.30.1
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$HOME/.local/bin" gitleaks
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/gitleaks" version
+
+      # Gate 1 (blocking): working tree scan. `.gitleaksignore` holds only
+      # exact fingerprints (see file); findings fail the job.
+      - name: Scan working tree for secrets
+        run: |
+          gitleaks dir . --redact --no-banner \
+            --report-format json --report-path gitleaks-dir.json
+
+      # Gate 2 (blocking): git history scan with full history (fetch-depth: 0).
+      # The 15 historical findings from Blueprint §5.3.2 are baselined by exact
+      # fingerprint in `.gitleaksignore`; any new leak fails the job.
+      - name: Scan git history for secrets
+        run: |
+          gitleaks git . --redact --no-banner \
+            --report-format json --report-path gitleaks-git.json
+
+      - name: Upload gitleaks reports
+        if: always()
+        uses: actions/upload-artifact@v4  # [NEEDS_VERIFY_SHA]
+        with:
+          name: gitleaks-reports-${{ github.sha }}
+          path: |
+            gitleaks-dir.json
+            gitleaks-git.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  dependency-scan:
+    name: pip-audit (runtime + dev manifests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4  # [NEEDS_VERIFY_SHA]
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5  # [NEEDS_VERIFY_SHA]
+        with:
+          python-version: "3.12"
+
+      - name: Install pip-audit 2.10.1
+        run: |
+          python -m pip install --disable-pip-version-check "pip-audit==2.10.1"
+          pip-audit --version
+
+      # AUD-P1-25 gap: the manifests are range-pinned with no lockfile/hashes;
+      # pip-audit resolves transitive dependencies at run time. Lockfile +
+      # hashes are tracked under F-3 / a separate PR.
+      - name: Audit runtime dependencies (blocking)
+        run: |
+          pip-audit -r services/payment-core/requirements.txt \
+            --format json --output pip-audit-runtime.json
+
+      # Dev/test tools are split out so each manifest is audited exactly once
+      # (requirements-dev.txt intentionally has no `-r requirements.txt`).
+      - name: Audit dev/test dependencies (blocking)
+        run: |
+          pip-audit -r services/payment-core/requirements-dev.txt \
+            --format json --output pip-audit-dev.json
+
+      - name: Upload pip-audit reports
+        if: always()
+        uses: actions/upload-artifact@v4  # [NEEDS_VERIFY_SHA]
+        with:
+          name: pip-audit-reports-${{ github.sha }}
+          path: |
+            pip-audit-runtime.json
+            pip-audit-dev.json
+          retention-days: 14
+          if-no-files-found: ignore

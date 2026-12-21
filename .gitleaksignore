@@ -1,0 +1,50 @@
+# Gitleaks baseline for payment-platform-sre — Chặng 2.1B
+# Only exact fingerprints are listed below; no rule/path/glob allowlists.
+# Verified against gitleaks 8.30.1 (`gitleaks dir .` and `gitleaks git .`).
+
+# --- Working-tree false positive (fixture, not a credential) ---
+# services/payment-core/tests/test_reaper.py:124 — rule generic-api-key,
+# idempotency-key fixture "test-reaper-pending-01".
+# Source: docs/phase-2/PHASE_2_1_BLUEPRINT.md §5.3.1 (#3).
+# File is under Scope Lock and must not be modified in 2.1B.
+services/payment-core/tests/test_reaper.py:generic-api-key:124
+
+# --- Phase 2.1A audit blueprint quoting scanner evidence ---
+# The blueprint's evidence tables (§5.3.1) quote the exact sample match strings
+# found during the read-only audit (RabbitMQ localhost default user:pass in a
+# curl command, and the test_reaper fixture key). Found again by local
+# `gitleaks dir .` / `gitleaks git .` in 2.1B; the blueprint is under Scope Lock
+# (cannot be edited) and is not a real secret. Exact file/rule/line only — if
+# lines shift, the gate fails closed instead of silently allowing the file.
+docs/phase-2/PHASE_2_1_BLUEPRINT.md:curl-auth-user:322
+docs/phase-2/PHASE_2_1_BLUEPRINT.md:curl-auth-user:323
+docs/phase-2/PHASE_2_1_BLUEPRINT.md:generic-api-key:324
+
+# --- Historical baseline: 15 exact fingerprints (Blueprint §5.3.2) ---
+# Local read-only `gitleaks git .` run: 7 commits × ci.yml:158
+# + 7 commits × ci.yml:163 + commit b39fbd4... × test_reaper.py:124 = 15.
+# Note: this differs from the older SSR count (5 hits / 6 commits); the 15-hit
+# baseline is the verified figure, reported without hiding the difference.
+# CI credentials below were ephemeral localhost RabbitMQ defaults; no history
+# rewrite is done in 2.1B.
+#
+# .github/workflows/ci.yml:158 (curl-auth-user) — 7 commits:
+11182a825c4553650aef40bce27b2acfdd584a94:.github/workflows/ci.yml:curl-auth-user:158
+1b1b52a86291229e540acc13dabb272c47a80c92:.github/workflows/ci.yml:curl-auth-user:158
+1f772eb9558074817bdaf7821e2ff4bc60dd4660:.github/workflows/ci.yml:curl-auth-user:158
+2459b69468bdaed1bdac596e404613dbaf438392:.github/workflows/ci.yml:curl-auth-user:158
+5f326ea5571685cc9461a2d4201959f724ffe8a1:.github/workflows/ci.yml:curl-auth-user:158
+947ab738b1ead6ba91670a667078523afb5101de:.github/workflows/ci.yml:curl-auth-user:158
+fbbf77bd9a7c88e0002cc06769be7784cff93123:.github/workflows/ci.yml:curl-auth-user:158
+#
+# .github/workflows/ci.yml:163 (curl-auth-user) — same 7 commits:
+11182a825c4553650aef40bce27b2acfdd584a94:.github/workflows/ci.yml:curl-auth-user:163
+1b1b52a86291229e540acc13dabb272c47a80c92:.github/workflows/ci.yml:curl-auth-user:163
+1f772eb9558074817bdaf7821e2ff4bc60dd4660:.github/workflows/ci.yml:curl-auth-user:163
+2459b69468bdaed1bdac596e404613dbaf438392:.github/workflows/ci.yml:curl-auth-user:163
+5f326ea5571685cc9461a2d4201959f724ffe8a1:.github/workflows/ci.yml:curl-auth-user:163
+947ab738b1ead6ba91670a667078523afb5101de:.github/workflows/ci.yml:curl-auth-user:163
+fbbf77bd9a7c88e0002cc06769be7784cff93123:.github/workflows/ci.yml:curl-auth-user:163
+#
+# services/payment-core/tests/test_reaper.py:124 (generic-api-key) — 1 commit:
+b39fbd4a81b40872f2ce40839f1e3ed3699881fc:services/payment-core/tests/test_reaper.py:generic-api-key:124

@@ -103,7 +103,8 @@ Dịch vụ sau khi lên:
 ```
 .
 ├── .dockerignore                       # loại .git/.env/tests/chaos-tests/docs khỏi build context
-├── .github/workflows/ci.yml            # CI: smoke test fail-fast + ruff/pytest + Trivy scan image
+├── .gitleaksignore                     # baseline exact fingerprints cho false positive / lịch sử test
+├── .github/workflows/ci.yml            # CI DevSecOps: smoke/lint/pytest + UID check + Trivy, gitleaks, pip-audit
 ├── docs/
 │   ├── DESIGN.md                       # Thiết kế nghiệp vụ & schema
 │   └── architecture-visualizer.html    # Sơ đồ luồng tương tác (standalone, mở bằng trình duyệt)
@@ -117,7 +118,8 @@ Dịch vụ sau khi lên:
 │       └── smoke_test.sql              # Kịch bản kiểm chứng idempotency/lease/ledger/outbox/DLQ
 ├── services/payment-core/
 │   ├── Dockerfile                      # multi-stage python:3.12-slim, USER 10001:10001 (PodSecurity restricted), image payment-core
-│   ├── requirements.txt
+│   ├── requirements.txt                # dependency runtime tối giản cho image production
+│   ├── requirements-dev.txt            # dependency dev/test tách riêng (pytest, pytest-asyncio, httpx, ruff)
 │   ├── pytest.ini
 │   ├── tests/                          # integration test: idempotency, fencing, insufficient funds, DB guards
 │   └── app/
@@ -181,6 +183,16 @@ make invariants   # 5 bất biến: lệch số dư cache/sổ cái, tổng số
 make test         # pytest integration (idempotency/fencing/DB guards)
 make chaos        # 5 kịch bản chaos + bất biến sau mỗi kịch bản (xem chaos-tests/README.md)
 ```
+
+## CI & Shift-Left Security
+
+Workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) chạy 3 job độc lập trên mỗi `push` / `pull_request`:
+
+| Job | Cổng kiểm tra | Hành vi |
+| --- | --- | --- |
+| `build-test` | Schema smoke test, RabbitMQ topology check, `ruff`, `pytest`, build `payment-core:ci`, kiểm tra non-root `10001:10001` (config + runtime), `trivy` | Fail nếu lỗi test/lint, sai UID/GID `10001:10001`, hoặc có CVE mức `CRITICAL` (báo cáo `HIGH` được upload làm artifact) |
+| `secret-scan` | `gitleaks` (quét working tree `dir` và toàn bộ lịch sử `git`) | Fail nếu phát hiện secret mới ngoài baseline exact-fingerprint trong [`.gitleaksignore`](.gitleaksignore) |
+| `dependency-scan` | `pip-audit` trên cả `requirements.txt` (runtime) và `requirements-dev.txt` (dev/test) | Fail nếu phát hiện CVE trong dependency Python |
 
 ## Biến môi trường
 
