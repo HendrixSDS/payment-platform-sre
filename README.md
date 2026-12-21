@@ -3,7 +3,7 @@
 Hệ thống thanh toán mẫu tập trung vào **độ tin cậy**: DB là nguồn sự thật,
 RabbitMQ chỉ là "chuông báo", và mọi cơ chế ở tầng ứng dụng đều có một chốt
 chặn ở tầng DB (UNIQUE, CHECK, trigger). Thiết kế đầy đủ nằm ở [`docs/DESIGN.md`](docs/DESIGN.md).
-Xem sơ đồ luồng tương tác trực quan (mở trực tiếp bằng trình duyệt): [`docs/architecture-visualizer.html`](docs/architecture-visualizer.html).
+Xem sơ đồ luồng tương tác trực quan (live trên GitHub Pages): [`Payment Core Architecture Visualizer`](https://hendrixsds.github.io/payment-platform-sre/architecture-visualizer.html) (mã nguồn: [`docs/architecture-visualizer.html`](docs/architecture-visualizer.html)).
 
 Repo gồm hai giai đoạn đã hoàn thành:
 
